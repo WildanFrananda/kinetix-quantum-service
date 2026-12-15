@@ -56,14 +56,22 @@ class QdkLocalSimulatorAdapter(LocalSimulatorPort):
         started = time.perf_counter()
         raw_shots: Sequence[object] = qsharp.run(entrypoint, shots=shots)
         elapsed = time.perf_counter() - started
-        counts = self._aggregate_shots(raw_shots)
-        return LocalSimulationResult(counts=counts, duration_seconds=elapsed)
+        bitstrings = tuple(self._normalize_shot(shot) for shot in raw_shots)
+        counts: Dict[str, int] = {}
+        for bitstring in bitstrings:
+            counts[bitstring] = counts.get(bitstring, 0) + 1
+        return LocalSimulationResult(
+            counts=counts,
+            raw_bitstrings=bitstrings,
+            duration_seconds=elapsed,
+        )
 
     def _hash_quantum_sources(self) -> str:
         digest = hashlib.sha256()
         src_dir = self._project_root / "src"
-        for qs_file in sorted(src_dir.glob("*.qs")):
-            digest.update(qs_file.name.encode("utf-8"))
+        for qs_file in sorted(src_dir.rglob("*.qs")):
+            rel_name = qs_file.relative_to(src_dir).as_posix()
+            digest.update(rel_name.encode("utf-8"))
             digest.update(qs_file.read_bytes())
         return digest.hexdigest()
 

@@ -1,15 +1,18 @@
 import json
 import uuid
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Optional
 
 from application.ports.artifact_store import ArtifactStorePort
+from application.ports.backend_health_repository import BackendHealthRepositoryPort
 from application.ports.budget_ledger_repository import BudgetLedgerRepositoryPort
 from application.ports.clock import ClockPort
 from application.ports.job_repository import JobRepositoryPort
 from application.ports.local_simulator import LocalSimulatorPort
 from application.ports.metrics_sink import MetricsSinkPort
 from application.ports.qpu_client import QpuClientPort
+from application.run_calibration_probe_use_case import RunCalibrationProbeUseCase
+from application.run_fair_tie_breaker_use_case import RunFairTieBreakerUseCase
 from domain.enums import (
     ExecutionTarget,
     JobOutcome,
@@ -26,11 +29,11 @@ from domain.errors import (
 from domain.quantum_job import QuantumJob
 
 _WORKLOAD_ENTRYPOINTS: Dict[WorkloadType, str] = {
-    WorkloadType.CALIBRATION_PROBE: "Kinetix.Quantum.BellState()",
-    WorkloadType.FAIR_TIE_BREAKER: "Kinetix.Quantum.BellState()",
-    WorkloadType.GROVER_PROMO_SEARCH: "Kinetix.Quantum.BellState()",
-    WorkloadType.WAREHOUSE_WAVE_QAOA: "Kinetix.Quantum.BellState()",
-    WorkloadType.MATCHING_DISPATCH_QAOA: "Kinetix.Quantum.BellState()",
+    WorkloadType.CALIBRATION_PROBE: "Kinetix.Quantum.Workloads.BellProbe()",
+    WorkloadType.FAIR_TIE_BREAKER: "Kinetix.Quantum.Workloads.SampleUniformBits(2)",
+    WorkloadType.GROVER_PROMO_SEARCH: "Kinetix.Quantum.Workloads.BellProbe()",
+    WorkloadType.WAREHOUSE_WAVE_QAOA: "Kinetix.Quantum.Workloads.BellProbe()",
+    WorkloadType.MATCHING_DISPATCH_QAOA: "Kinetix.Quantum.Workloads.BellProbe()",
 }
 
 
@@ -57,6 +60,7 @@ class SubmitQuantumJobUseCase:
         clock: ClockPort,
         metrics: MetricsSinkPort,
         max_local_sim_qubits: int,
+        health_repo: Optional[BackendHealthRepositoryPort] = None,
     ) -> None:
         self._job_repo = job_repo
         self._budget_repo = budget_repo
@@ -66,6 +70,31 @@ class SubmitQuantumJobUseCase:
         self._clock = clock
         self._metrics = metrics
         self._max_local_sim_qubits = max_local_sim_qubits
+        self._calibration_probe: Optional[RunCalibrationProbeUseCase] = (
+            RunCalibrationProbeUseCase(
+                job_repo=job_repo,
+                budget_repo=budget_repo,
+                health_repo=health_repo,
+                artifact_store=artifact_store,
+                local_simulator=local_simulator,
+                qpu_client=qpu_client,
+                clock=clock,
+                metrics=metrics,
+                max_local_sim_qubits=max_local_sim_qubits,
+            )
+            if health_repo is not None
+            else None
+        )
+        self._fair_tie_breaker = RunFairTieBreakerUseCase(
+            job_repo=job_repo,
+            budget_repo=budget_repo,
+            artifact_store=artifact_store,
+            local_simulator=local_simulator,
+            qpu_client=qpu_client,
+            clock=clock,
+            metrics=metrics,
+            max_local_sim_qubits=max_local_sim_qubits,
+        )
 
     def execute(self, command: SubmitQuantumJobCommand) -> QuantumJob:
         existing = self._job_repo.get_by_idempotency_key(command.idempotency_key)
@@ -115,6 +144,15 @@ class SubmitQuantumJobUseCase:
             updated_at=now,
         )
         self._job_repo.save(job)
+
+        if (
+            command.workload_type is WorkloadType.CALIBRATION_PROBE
+            and self._calibration_probe is not None
+        ):
+            return self._calibration_probe.execute_for_job(job)
+
+        if command.workload_type is WorkloadType.FAIR_TIE_BREAKER:
+            return self._fair_tie_breaker.execute_for_job(job)
 
         if command.execution_target is ExecutionTarget.LOCAL_SIM:
             return self._execute_local(job, entrypoint, bundle.qir_ll, bundle.qasm)

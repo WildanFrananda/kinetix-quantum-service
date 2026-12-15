@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Dict
+from typing import Dict, Tuple
 
 from domain.enums import OpenQasmVersion
 
@@ -19,6 +19,7 @@ class CompiledCircuitBundle:
 @dataclass(frozen=True)
 class LocalSimulationResult:
     counts: Dict[str, int]
+    raw_bitstrings: Tuple[str, ...]
     duration_seconds: float
 
 

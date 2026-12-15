@@ -323,7 +323,8 @@ class QirBaseToOpenQasmTranspiler:
         return value
 
     def _format_angle(self, value: float) -> str:
-        return f"{value:.15g}"
+        normalized = 0.0 if value == 0.0 else value
+        return f"{normalized:.15g}"
 
     def _split_args(self, raw_args: str) -> List[str]:
         if not raw_args:

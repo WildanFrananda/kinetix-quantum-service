@@ -196,8 +196,10 @@ class FakeLocalSimulator(LocalSimulatorPort):
         shots: int,
     ) -> LocalSimulationResult:
         half = shots // 2
+        bitstrings = tuple(["00"] * half + ["11"] * (shots - half))
         return LocalSimulationResult(
             counts={"00": half, "11": shots - half},
+            raw_bitstrings=bitstrings,
             duration_seconds=0.012,
         )
 
@@ -247,6 +249,22 @@ class FakeQpuClient(QpuClientPort):
             status="Queued",
         )
 
+    def wait_for_completion(
+        self,
+        openquantum_job_id: str,
+        timeout_seconds: int = 600,
+    ) -> QpuJobLookup:
+        for lookup in self.remote_jobs.values():
+            if lookup.openquantum_job_id == openquantum_job_id:
+                return lookup
+        return QpuJobLookup(
+            openquantum_job_id=openquantum_job_id,
+            name=openquantum_job_id,
+            status="Completed",
+            counts={"00": 128, "11": 128},
+            calibration_json='{"backend":"fake"}',
+        )
+
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:
         if self.lookup_unavailable:
             raise QpuUnavailableError("Open Quantum list_jobs unavailable")
@@ -258,6 +276,7 @@ class FakeMetricsSink(MetricsSinkPort):
         self.outcomes: List[JobOutcome] = []
         self.sim_durations: List[float] = []
         self.last_window: Optional[BudgetLedgerWindow] = None
+        self.last_health: Optional[BackendHealthRecord] = None
 
     def record_job_outcome(
         self,
@@ -277,3 +296,6 @@ class FakeMetricsSink(MetricsSinkPort):
 
     def record_budget_window(self, window: BudgetLedgerWindow) -> None:
         self.last_window = window
+
+    def record_backend_health(self, record: BackendHealthRecord) -> None:
+        self.last_health = record

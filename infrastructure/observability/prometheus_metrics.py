@@ -1,6 +1,7 @@
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 
 from application.ports.metrics_sink import MetricsSinkPort
+from domain.backend_health import BackendHealthRecord
 from domain.budget_ledger import BudgetLedgerWindow
 from domain.enums import ExecutionTarget, JobOutcome, WorkloadType
 
@@ -34,6 +35,18 @@ class PrometheusMetricsSink(MetricsSinkPort):
             "quantum_budget_millicredits",
             "Current Spark budget millicredits by state",
             ["window_id", "state"],
+            registry=self._registry,
+        )
+        self._backend_chsh_s = Gauge(
+            "quantum_backend_chsh_s",
+            "Latest empirical CHSH |S| statistic per quantum backend",
+            ["backend"],
+            registry=self._registry,
+        )
+        self._backend_bell_fidelity = Gauge(
+            "quantum_backend_bell_fidelity",
+            "Latest empirical Bell state fidelity per quantum backend",
+            ["backend"],
             registry=self._registry,
         )
 
@@ -77,6 +90,16 @@ class PrometheusMetricsSink(MetricsSinkPort):
             window_id=window.window_id,
             state="remaining",
         ).set(float(window.millicredits_remaining))
+
+    def record_backend_health(self, record: BackendHealthRecord) -> None:
+        if record.latest_chsh_s is not None:
+            self._backend_chsh_s.labels(backend=record.backend_class_id).set(
+                record.latest_chsh_s
+            )
+        if record.latest_bell_fidelity is not None:
+            self._backend_bell_fidelity.labels(backend=record.backend_class_id).set(
+                record.latest_bell_fidelity
+            )
 
     def render_latest(self) -> bytes:
         return bytes(generate_latest(self._registry))

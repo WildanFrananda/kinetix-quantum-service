@@ -86,6 +86,7 @@ def run_service() -> int:
             clock=clock,
             metrics=metrics,
             max_local_sim_qubits=config.max_local_sim_qubits,
+            health_repo=health_repo,
         ),
         get_job=GetQuantumJobUseCase(job_repo),
         list_jobs=ListQuantumJobsUseCase(job_repo),
