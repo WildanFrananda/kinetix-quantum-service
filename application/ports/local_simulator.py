@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Dict, Tuple
 
 from domain.enums import OpenQasmVersion
+from domain.grover_promo_search import FaultTolerantResourceEstimate
 
 
 @dataclass(frozen=True)
@@ -38,4 +39,11 @@ class LocalSimulatorPort(ABC):
         entrypoint: str,
         shots: int,
     ) -> LocalSimulationResult:
+        raise NotImplementedError
+
+    @abstractmethod
+    def estimate_resources(
+        self,
+        entrypoint: str,
+    ) -> FaultTolerantResourceEstimate:
         raise NotImplementedError

@@ -5,6 +5,7 @@ from application.ports.artifact_store import ArtifactStorePort
 from application.ports.backend_health_repository import BackendHealthRepositoryPort
 from application.ports.budget_ledger_repository import BudgetLedgerRepositoryPort
 from application.ports.clock import ClockPort
+from application.ports.frozen_angle_repository import FrozenAngleRepositoryPort
 from application.ports.job_repository import JobRepositoryPort
 from application.ports.local_simulator import (
     CompiledCircuitBundle,
@@ -28,6 +29,8 @@ from domain.enums import (
     WorkloadType,
 )
 from domain.errors import QpuUnavailableError, SubmitUnknownError
+from domain.frozen_angles import FrozenQaoaAngles
+from domain.grover_promo_search import FaultTolerantResourceEstimate
 from domain.quantum_job import QuantumJob
 
 
@@ -159,6 +162,28 @@ class InMemoryBackendHealthRepository(BackendHealthRepositoryPort):
         ]
 
 
+class InMemoryFrozenAngleRepository(FrozenAngleRepositoryPort):
+    def __init__(self) -> None:
+        self._items: List[FrozenQaoaAngles] = []
+
+    def save(self, angles: FrozenQaoaAngles) -> None:
+        self._items.append(angles)
+
+    def get_latest(
+        self,
+        workload_key: str,
+        depth_p: int,
+    ) -> Optional[FrozenQaoaAngles]:
+        matches = [
+            item
+            for item in self._items
+            if item.workload_key == workload_key and item.depth_p == depth_p
+        ]
+        if not matches:
+            return None
+        return matches[-1]
+
+
 class InMemoryArtifactStore(ArtifactStorePort):
     def __init__(self) -> None:
         self.objects: Dict[str, str] = {}
@@ -201,6 +226,21 @@ class FakeLocalSimulator(LocalSimulatorPort):
             counts={"00": half, "11": shots - half},
             raw_bitstrings=bitstrings,
             duration_seconds=0.012,
+        )
+
+    def estimate_resources(
+        self,
+        entrypoint: str,
+    ) -> FaultTolerantResourceEstimate:
+        return FaultTolerantResourceEstimate(
+            logical_qubits=8,
+            physical_qubits=50000,
+            t_count=100,
+            ccz_count=20,
+            rotation_count=0,
+            measurement_count=3,
+            runtime_nanoseconds=1000000,
+            rqops=500000,
         )
 
 

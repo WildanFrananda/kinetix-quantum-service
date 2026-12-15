@@ -18,6 +18,7 @@ from application.submit_job_use_case import SubmitQuantumJobUseCase
 from infrastructure.clock.utc_clock import UtcClock
 from infrastructure.compiler.qdk_adapter import QdkLocalSimulatorAdapter
 from infrastructure.compiler.qir_transpiler import QirBaseToOpenQasmTranspiler
+from infrastructure.compiler.scipy_qaoa_optimizer import ScipyQaoaWarmStartOptimizer
 from infrastructure.config.settings import QuantumServiceConfig
 from infrastructure.grpc.grpc_server import QuantumGrpcServer
 from infrastructure.grpc.quantum_servicer import QuantumGrpcServicer
@@ -29,6 +30,9 @@ from infrastructure.persistence.postgres_backend_health_repository import (
 )
 from infrastructure.persistence.postgres_budget_ledger_repository import (
     PostgresBudgetLedgerRepository,
+)
+from infrastructure.persistence.postgres_frozen_angle_repository import (
+    PostgresFrozenAngleRepository,
 )
 from infrastructure.persistence.postgres_job_repository import PostgresJobRepository
 from infrastructure.qpu.openquantum_adapter import OpenQuantumQpuAdapter
@@ -57,6 +61,8 @@ def run_service() -> int:
         max_millicredits_per_job=config.max_millicredits_per_job,
     )
     health_repo = PostgresBackendHealthRepository(db)
+    frozen_angle_repo = PostgresFrozenAngleRepository(db)
+    qaoa_optimizer = ScipyQaoaWarmStartOptimizer()
     metrics.record_budget_window(budget_repo.get_or_create_active_window(clock.now()))
 
     artifact_store = VersityGwArtifactStore(
@@ -87,6 +93,8 @@ def run_service() -> int:
             metrics=metrics,
             max_local_sim_qubits=config.max_local_sim_qubits,
             health_repo=health_repo,
+            frozen_angle_repo=frozen_angle_repo,
+            qaoa_optimizer=qaoa_optimizer,
         ),
         get_job=GetQuantumJobUseCase(job_repo),
         list_jobs=ListQuantumJobsUseCase(job_repo),

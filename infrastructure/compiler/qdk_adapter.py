@@ -11,6 +11,7 @@ from application.ports.local_simulator import (
     LocalSimulatorPort,
 )
 from domain.enums import OpenQasmVersion
+from domain.grover_promo_search import FaultTolerantResourceEstimate
 from infrastructure.compiler.qir_transpiler import QirBaseToOpenQasmTranspiler
 
 
@@ -64,6 +65,25 @@ class QdkLocalSimulatorAdapter(LocalSimulatorPort):
             counts=counts,
             raw_bitstrings=bitstrings,
             duration_seconds=elapsed,
+        )
+
+    def estimate_resources(
+        self,
+        entrypoint: str,
+    ) -> FaultTolerantResourceEstimate:
+        qsharp.init(project_root=str(self._project_root))
+        raw = qsharp.estimate(entrypoint)
+        logical = raw["logicalCounts"]
+        physical = raw["physicalCounts"]
+        return FaultTolerantResourceEstimate(
+            logical_qubits=int(logical.get("numQubits", 0)),
+            physical_qubits=int(physical.get("physicalQubits", 0)),
+            t_count=int(logical.get("tCount", 0)),
+            ccz_count=int(logical.get("cczCount", 0)),
+            rotation_count=int(logical.get("rotationCount", 0)),
+            measurement_count=int(logical.get("measurementCount", 0)),
+            runtime_nanoseconds=int(physical.get("runtime", 0)),
+            rqops=int(physical.get("rqops", 0)),
         )
 
     def _hash_quantum_sources(self) -> str:

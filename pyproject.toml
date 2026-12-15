@@ -19,6 +19,8 @@ module = [
     "grpc_health.*",
     "prometheus_client",
     "prometheus_client.*",
+    "scipy",
+    "scipy.*",
 ]
 ignore_missing_imports = true
 

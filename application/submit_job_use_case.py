@@ -7,12 +7,16 @@ from application.ports.artifact_store import ArtifactStorePort
 from application.ports.backend_health_repository import BackendHealthRepositoryPort
 from application.ports.budget_ledger_repository import BudgetLedgerRepositoryPort
 from application.ports.clock import ClockPort
+from application.ports.frozen_angle_repository import FrozenAngleRepositoryPort
 from application.ports.job_repository import JobRepositoryPort
 from application.ports.local_simulator import LocalSimulatorPort
 from application.ports.metrics_sink import MetricsSinkPort
+from application.ports.qaoa_optimizer import QaoaOptimizerPort
 from application.ports.qpu_client import QpuClientPort
 from application.run_calibration_probe_use_case import RunCalibrationProbeUseCase
 from application.run_fair_tie_breaker_use_case import RunFairTieBreakerUseCase
+from application.run_grover_promo_search_use_case import RunGroverPromoSearchUseCase
+from application.run_warehouse_wave_qaoa_use_case import RunWarehouseWaveQaoaUseCase
 from domain.enums import (
     ExecutionTarget,
     JobOutcome,
@@ -61,6 +65,8 @@ class SubmitQuantumJobUseCase:
         metrics: MetricsSinkPort,
         max_local_sim_qubits: int,
         health_repo: Optional[BackendHealthRepositoryPort] = None,
+        frozen_angle_repo: Optional[FrozenAngleRepositoryPort] = None,
+        qaoa_optimizer: Optional[QaoaOptimizerPort] = None,
     ) -> None:
         self._job_repo = job_repo
         self._budget_repo = budget_repo
@@ -94,6 +100,32 @@ class SubmitQuantumJobUseCase:
             clock=clock,
             metrics=metrics,
             max_local_sim_qubits=max_local_sim_qubits,
+        )
+        self._grover_promo_search = RunGroverPromoSearchUseCase(
+            job_repo=job_repo,
+            budget_repo=budget_repo,
+            artifact_store=artifact_store,
+            local_simulator=local_simulator,
+            qpu_client=qpu_client,
+            clock=clock,
+            metrics=metrics,
+            max_local_sim_qubits=max_local_sim_qubits,
+        )
+        self._warehouse_wave_qaoa: Optional[RunWarehouseWaveQaoaUseCase] = (
+            RunWarehouseWaveQaoaUseCase(
+                job_repo=job_repo,
+                budget_repo=budget_repo,
+                frozen_angle_repo=frozen_angle_repo,
+                artifact_store=artifact_store,
+                local_simulator=local_simulator,
+                qaoa_optimizer=qaoa_optimizer,
+                qpu_client=qpu_client,
+                clock=clock,
+                metrics=metrics,
+                max_local_sim_qubits=max_local_sim_qubits,
+            )
+            if frozen_angle_repo is not None and qaoa_optimizer is not None
+            else None
         )
 
     def execute(self, command: SubmitQuantumJobCommand) -> QuantumJob:
@@ -153,6 +185,15 @@ class SubmitQuantumJobUseCase:
 
         if command.workload_type is WorkloadType.FAIR_TIE_BREAKER:
             return self._fair_tie_breaker.execute_for_job(job)
+
+        if command.workload_type is WorkloadType.GROVER_PROMO_SEARCH:
+            return self._grover_promo_search.execute_for_job(job)
+
+        if (
+            command.workload_type is WorkloadType.WAREHOUSE_WAVE_QAOA
+            and self._warehouse_wave_qaoa is not None
+        ):
+            return self._warehouse_wave_qaoa.execute_for_job(job)
 
         if command.execution_target is ExecutionTarget.LOCAL_SIM:
             return self._execute_local(job, entrypoint, bundle.qir_ll, bundle.qasm)
