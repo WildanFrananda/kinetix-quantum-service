@@ -1,0 +1,15 @@
+{
+  "python.analysis.extraPaths": [
+    "./infrastructure/grpc/generated"
+  ],
+  "python.testing.pytestEnabled": true,
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestArgs": [
+    "tests"
+  ],
+  "Q#.targetProfile": "base",
+  "files.associations": {
+    "*.qs": "qsharp",
+    "*.qasm": "qasm"
+  }
+}

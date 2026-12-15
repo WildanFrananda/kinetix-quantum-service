@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+
+./bin/dev sh -c '
+set -eu
+out="/app/tests/fixtures/pki"
+rm -rf "$out"
+mkdir -p "$out/ca" "$out/foreign-ca"
+
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$out/ca/ca.key" -out "$out/ca/ca.crt" \
+  -days 2 -subj "/CN=Kinetix Quantum Test CA" >/dev/null 2>&1
+
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$out/foreign-ca/ca.key" -out "$out/foreign-ca/ca.crt" \
+  -days 2 -subj "/CN=Foreign Mesh CA" >/dev/null 2>&1
+
+issue_leaf() {
+  name="$1"
+  ca_dir="$2"
+  cn="$3"
+  san="$4"
+  mkdir -p "$out/$name"
+  ext_file="$out/$name/ext.cnf"
+  cat > "$ext_file" <<EOF
+basicConstraints=CA:FALSE
+keyUsage=digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth,clientAuth
+subjectAltName=$san
+EOF
+  openssl req -new -newkey rsa:2048 -nodes \
+    -keyout "$out/$name/tls.key" -out "$out/$name/tls.csr" \
+    -subj "/CN=$cn" >/dev/null 2>&1
+  openssl x509 -req -in "$out/$name/tls.csr" \
+    -CA "$out/$ca_dir/ca.crt" -CAkey "$out/$ca_dir/ca.key" -CAcreateserial \
+    -out "$out/$name/tls.crt" -days 2 -extfile "$ext_file" >/dev/null 2>&1
+  cp "$out/$ca_dir/ca.crt" "$out/$name/ca.pem"
+  rm -f "$out/$name/tls.csr" "$ext_file"
+}
+
+issue_leaf quantum ca kinetix-quantum-service "URI:spiffe://kinetix.local/service/quantum,DNS:localhost,IP:127.0.0.1"
+issue_leaf edge ca kinetix-edge-service "URI:spiffe://kinetix.local/service/edge,DNS:localhost"
+issue_leaf review ca kinetix-review-service "URI:spiffe://kinetix.local/service/review,DNS:localhost"
+issue_leaf cn-only ca kinetix-edge-service "DNS:localhost"
+issue_leaf foreign-edge foreign-ca kinetix-edge-service "URI:spiffe://kinetix.local/service/edge,DNS:localhost"
+'

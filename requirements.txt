@@ -1,0 +1,10 @@
+qdk==1.35.0
+openquantum-sdk==1.2.3
+scipy==1.18.1
+grpcio==1.86.0
+grpcio-health-checking==1.86.0
+protobuf==7.37.0
+psycopg==3.3.10
+psycopg-binary==3.3.10
+boto3==1.44.23
+prometheus-client==0.26.0

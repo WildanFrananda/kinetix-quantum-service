@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+
+DEV_IMAGE="kinetix-quantum-service:dev"
+
+if [ "${1:-}" = "build" ]; then
+  exec docker build --target dev -t "$DEV_IMAGE" .
+fi
+
+if [ "${1:-}" = "build-prod" ]; then
+  exec docker build --target prod -t "kinetix-quantum-service:prod" .
+fi
+
+exec docker run --rm \
+  -v "$(pwd):/app" \
+  -w /app \
+  "$DEV_IMAGE" "$@"

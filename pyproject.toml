@@ -1,0 +1,31 @@
+[tool.mypy]
+python_version = "3.12"
+strict = true
+disallow_any_explicit = true
+disallow_any_generics = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "qdk",
+    "qdk.*",
+    "openquantum_sdk",
+    "openquantum_sdk.*",
+    "boto3",
+    "boto3.*",
+    "botocore",
+    "botocore.*",
+    "grpc_health",
+    "grpc_health.*",
+    "prometheus_client",
+    "prometheus_client.*",
+]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["infrastructure.grpc.generated.*"]
+ignore_errors = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

@@ -1,0 +1,20 @@
+services:
+  kinetix-quantum-postgres:
+    image: postgres:16-alpine
+    container_name: kinetix-quantum-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kinetix_quantum}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kinetix_quantum_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-kinetix_quantum_dev}
+    ports:
+      - "5445:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kinetix_quantum} -d ${POSTGRES_DB:-kinetix_quantum_dev}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    volumes:
+      - quantum_pgdata:/var/lib/postgresql/data
+
+volumes:
+  quantum_pgdata:

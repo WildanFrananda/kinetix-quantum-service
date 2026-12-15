@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+
+./bin/dev build
+./bin/sync-contracts
+./bin/test-pki
+./bin/dev python scripts/check_house_style.py
+./bin/dev python -m mypy domain application infrastructure tests scripts
+./bin/dev python -m pytest -v
+./bin/dev build-prod

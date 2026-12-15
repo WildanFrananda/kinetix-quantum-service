@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+
+CONTRACTS_DIR="${KINETIX_CONTRACTS_DIR:-../kinetix-contracts}"
+PROTO_SRC="$CONTRACTS_DIR/proto/quantum/v1/quantum.proto"
+
+if [ ! -f "$PROTO_SRC" ]; then
+  echo "Contracts proto not found: $PROTO_SRC" >&2
+  exit 1
+fi
+
+mkdir -p .contracts/proto/quantum/v1
+cp "$PROTO_SRC" .contracts/proto/quantum/v1/quantum.proto
+
+rm -rf infrastructure/grpc/generated/quantum
+mkdir -p infrastructure/grpc/generated
+
+./bin/dev python -m grpc_tools.protoc \
+  -I /app/.contracts/proto \
+  --python_out=/app/infrastructure/grpc/generated \
+  --grpc_python_out=/app/infrastructure/grpc/generated \
+  --mypy_out=/app/infrastructure/grpc/generated \
+  --mypy_grpc_out=/app/infrastructure/grpc/generated \
+  /app/.contracts/proto/quantum/v1/quantum.proto
+
+touch infrastructure/grpc/generated/__init__.py
+touch infrastructure/grpc/generated/quantum/__init__.py
+touch infrastructure/grpc/generated/quantum/v1/__init__.py
+
+./bin/dev python -c '
+from pathlib import Path
+for name in ("quantum_pb2_grpc.py", "quantum_pb2_grpc.pyi"):
+    path = Path("infrastructure/grpc/generated/quantum/v1") / name
+    text = path.read_text(encoding="utf-8")
+    text = text.replace(
+        "from quantum.v1 import quantum_pb2",
+        "from infrastructure.grpc.generated.quantum.v1 import quantum_pb2",
+    )
+    text = text.replace(
+        "import quantum.v1.quantum_pb2",
+        "import infrastructure.grpc.generated.quantum.v1.quantum_pb2",
+    )
+    text = text.replace(
+        "quantum.v1.quantum_pb2.",
+        "infrastructure.grpc.generated.quantum.v1.quantum_pb2.",
+    )
+    path.write_text(text, encoding="utf-8")
+'
