@@ -16,6 +16,9 @@ from application.ports.qpu_client import QpuClientPort
 from application.run_calibration_probe_use_case import RunCalibrationProbeUseCase
 from application.run_fair_tie_breaker_use_case import RunFairTieBreakerUseCase
 from application.run_grover_promo_search_use_case import RunGroverPromoSearchUseCase
+from application.run_matching_dispatch_qaoa_use_case import (
+    RunMatchingDispatchQaoaUseCase,
+)
 from application.run_warehouse_wave_qaoa_use_case import RunWarehouseWaveQaoaUseCase
 from domain.enums import (
     ExecutionTarget,
@@ -127,6 +130,22 @@ class SubmitQuantumJobUseCase:
             if frozen_angle_repo is not None and qaoa_optimizer is not None
             else None
         )
+        self._matching_dispatch_qaoa: Optional[RunMatchingDispatchQaoaUseCase] = (
+            RunMatchingDispatchQaoaUseCase(
+                job_repo=job_repo,
+                budget_repo=budget_repo,
+                frozen_angle_repo=frozen_angle_repo,
+                artifact_store=artifact_store,
+                local_simulator=local_simulator,
+                qaoa_optimizer=qaoa_optimizer,
+                qpu_client=qpu_client,
+                clock=clock,
+                metrics=metrics,
+                max_local_sim_qubits=max_local_sim_qubits,
+            )
+            if frozen_angle_repo is not None and qaoa_optimizer is not None
+            else None
+        )
 
     def execute(self, command: SubmitQuantumJobCommand) -> QuantumJob:
         existing = self._job_repo.get_by_idempotency_key(command.idempotency_key)
@@ -194,6 +213,12 @@ class SubmitQuantumJobUseCase:
             and self._warehouse_wave_qaoa is not None
         ):
             return self._warehouse_wave_qaoa.execute_for_job(job)
+
+        if (
+            command.workload_type is WorkloadType.MATCHING_DISPATCH_QAOA
+            and self._matching_dispatch_qaoa is not None
+        ):
+            return self._matching_dispatch_qaoa.execute_for_job(job)
 
         if command.execution_target is ExecutionTarget.LOCAL_SIM:
             return self._execute_local(job, entrypoint, bundle.qir_ll, bundle.qasm)
