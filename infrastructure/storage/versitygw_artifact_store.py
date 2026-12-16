@@ -1,7 +1,9 @@
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 from application.ports.artifact_store import ArtifactStorePort
+from domain.errors import ArtifactNotFoundError
 
 
 class VersityGwArtifactStore(ArtifactStorePort):
@@ -36,6 +38,12 @@ class VersityGwArtifactStore(ArtifactStorePort):
         return f"s3://{self._bucket}/{key}"
 
     def get_text(self, key: str) -> str:
-        response = self._client.get_object(Bucket=self._bucket, Key=key)
+        try:
+            response = self._client.get_object(Bucket=self._bucket, Key=key)
+        except ClientError as exc:
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if error_code in ("NoSuchKey", "404", "NotFound"):
+                raise ArtifactNotFoundError(f"Artifact not found: {key}") from exc
+            raise
         body = response["Body"].read()
         return bytes(body).decode("utf-8")

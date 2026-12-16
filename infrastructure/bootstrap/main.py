@@ -5,8 +5,10 @@ from pathlib import Path
 from types import FrameType
 from typing import Optional
 
+from application.preview_quote_use_case import PreviewQuantumQuoteUseCase
 from application.query_use_cases import (
     GetBudgetSummaryUseCase,
+    GetQuantumArtifactUseCase,
     GetQuantumJobUseCase,
     ListBackendHealthUseCase,
     ListQuantumJobsUseCase,
@@ -23,6 +25,7 @@ from infrastructure.config.settings import QuantumServiceConfig
 from infrastructure.grpc.grpc_server import QuantumGrpcServer
 from infrastructure.grpc.quantum_servicer import QuantumGrpcServicer
 from infrastructure.http.ops_server import OpsHttpServer
+from infrastructure.http.quantum_http_api import QuantumHttpRouter
 from infrastructure.observability.prometheus_metrics import PrometheusMetricsSink
 from infrastructure.persistence.database import PostgresDatabase
 from infrastructure.persistence.postgres_backend_health_repository import (
@@ -82,32 +85,57 @@ def run_service() -> int:
         job_subcategory_id=config.openquantum_job_subcategory_id,
     )
 
+    submit_job = SubmitQuantumJobUseCase(
+        job_repo=job_repo,
+        budget_repo=budget_repo,
+        artifact_store=artifact_store,
+        local_simulator=local_sim,
+        qpu_client=qpu_client,
+        clock=clock,
+        metrics=metrics,
+        max_local_sim_qubits=config.max_local_sim_qubits,
+        health_repo=health_repo,
+        frozen_angle_repo=frozen_angle_repo,
+        qaoa_optimizer=qaoa_optimizer,
+    )
+    get_job = GetQuantumJobUseCase(job_repo)
+    list_jobs = ListQuantumJobsUseCase(job_repo)
+    get_budget = GetBudgetSummaryUseCase(budget_repo, clock)
+    list_health = ListBackendHealthUseCase(health_repo)
+    reconcile_unknown = ReconcileUnknownSubmissionsUseCase(
+        job_repo=job_repo,
+        budget_repo=budget_repo,
+        artifact_store=artifact_store,
+        qpu_client=qpu_client,
+        clock=clock,
+        metrics=metrics,
+    )
+    get_artifact = GetQuantumArtifactUseCase(job_repo, artifact_store)
+    preview_quote = PreviewQuantumQuoteUseCase(
+        budget_repo=budget_repo,
+        local_simulator=local_sim,
+        qpu_client=qpu_client,
+        clock=clock,
+    )
+
     servicer = QuantumGrpcServicer(
-        submit_job=SubmitQuantumJobUseCase(
-            job_repo=job_repo,
-            budget_repo=budget_repo,
-            artifact_store=artifact_store,
-            local_simulator=local_sim,
-            qpu_client=qpu_client,
-            clock=clock,
-            metrics=metrics,
-            max_local_sim_qubits=config.max_local_sim_qubits,
-            health_repo=health_repo,
-            frozen_angle_repo=frozen_angle_repo,
-            qaoa_optimizer=qaoa_optimizer,
-        ),
-        get_job=GetQuantumJobUseCase(job_repo),
-        list_jobs=ListQuantumJobsUseCase(job_repo),
-        get_budget=GetBudgetSummaryUseCase(budget_repo, clock),
-        list_health=ListBackendHealthUseCase(health_repo),
-        reconcile_unknown=ReconcileUnknownSubmissionsUseCase(
-            job_repo=job_repo,
-            budget_repo=budget_repo,
-            artifact_store=artifact_store,
-            qpu_client=qpu_client,
-            clock=clock,
-            metrics=metrics,
-        ),
+        submit_job=submit_job,
+        get_job=get_job,
+        list_jobs=list_jobs,
+        get_budget=get_budget,
+        list_health=list_health,
+        reconcile_unknown=reconcile_unknown,
+    )
+
+    api_router = QuantumHttpRouter(
+        submit_job=submit_job,
+        get_job=get_job,
+        list_jobs=list_jobs,
+        get_budget=get_budget,
+        list_health=list_health,
+        reconcile_unknown=reconcile_unknown,
+        get_artifact=get_artifact,
+        preview_quote=preview_quote,
     )
 
     grpc_server = QuantumGrpcServer(
@@ -116,6 +144,7 @@ def run_service() -> int:
         pki_dir=config.pki_dir,
         allow_list=config.spiffe_allow_list,
         servicer=servicer,
+        metrics_sink=metrics,
     )
     ops_server = OpsHttpServer(
         host=config.http_host,
@@ -123,6 +152,7 @@ def run_service() -> int:
         service_version=config.service_version,
         readiness_check=db.ping,
         metrics_sink=metrics,
+        api_router=api_router,
     )
 
     stop_event = threading.Event()

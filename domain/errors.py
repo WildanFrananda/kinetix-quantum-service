@@ -34,5 +34,9 @@ class JobNotFoundError(QuantumDomainError):
     pass
 
 
+class ArtifactNotFoundError(QuantumDomainError):
+    pass
+
+
 class InvalidConfigurationError(QuantumDomainError):
     pass

@@ -16,9 +16,28 @@ class PrometheusMetricsSink(MetricsSinkPort):
             registry=self._registry,
         )
         self._build_info.labels(
-            service="quantum",
+            service="kinetix-quantum-service",
             version=service_version,
         ).set(1.0)
+        self._http_requests_total = Counter(
+            "kinetix_http_requests_total",
+            "HTTP requests answered, by method, route template, and status",
+            ["method", "route", "status"],
+            registry=self._registry,
+        )
+        self._http_request_duration_seconds = Histogram(
+            "kinetix_http_request_duration_seconds",
+            "Time to answer an HTTP request, by method and route template",
+            ["method", "route"],
+            buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+            registry=self._registry,
+        )
+        self._grpc_server_calls_total = Counter(
+            "kinetix_grpc_server_calls_total",
+            "gRPC server RPC calls answered, by method and status code",
+            ["method", "grpc_code"],
+            registry=self._registry,
+        )
         self._jobs_total = Counter(
             "quantum_jobs_total",
             "Total quantum jobs processed by workload, target, backend, and outcome",
@@ -49,6 +68,29 @@ class PrometheusMetricsSink(MetricsSinkPort):
             ["backend"],
             registry=self._registry,
         )
+
+    def record_http_request(
+        self,
+        method: str,
+        route: str,
+        status: int,
+        duration_seconds: float,
+    ) -> None:
+        self._http_requests_total.labels(
+            method=method,
+            route=route,
+            status=str(status),
+        ).inc()
+        self._http_request_duration_seconds.labels(
+            method=method,
+            route=route,
+        ).observe(max(0.0, duration_seconds))
+
+    def record_grpc_server_call(self, method: str, grpc_code: str) -> None:
+        self._grpc_server_calls_total.labels(
+            method=method,
+            grpc_code=grpc_code,
+        ).inc()
 
     def record_job_outcome(
         self,
