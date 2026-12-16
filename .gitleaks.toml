@@ -1,0 +1,7 @@
+# gitleaks configuration for kinetix-quantum-service.
+#
+# gitleaks picks this up automatically from the repository root, so both the CI security workflow
+# and local `gitleaks detect` enforce identical secret-scanning rules.
+
+[extend]
+useDefault = true

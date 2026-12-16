@@ -1,0 +1,35 @@
+language: "en-US"
+reviews:
+  profile: "assertive"
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+      - "development"
+  path_instructions:
+    - path: "quantum/**"
+      instructions: |
+        - Keep all Q# modules compatible with TargetProfile.Base (use MResetZ, no dynamic mid-circuit branching, reversible within/apply uncomputation for ancillas).
+        - Verify no hardcoded production payloads or PII ever appear inside Q# circuits.
+    - path: "domain/**"
+      instructions: |
+        - Enforce strict hexagonal isolation: domain/ must have zero imports from application/, infrastructure/, qdk, openquantum, psycopg, boto3, or grpc.
+        - Enforce exact integer int64 millicredits accounting, MAX_LOCAL_SIM_QUBITS <= 16 ceiling, zero auto-retry on SUBMIT_UNKNOWN, and zero variational loops on REAL_QPU.
+        - Enforce zero comments in Python source files and strict mypy typing without Any or type: ignore.
+    - path: "application/**"
+      instructions: |
+        - Ensure use cases depend only on domain/ and application/ports/ and enforce two-phase Reserve -> Quote -> Commit before any Open Quantum QPU submission.
+    - path: "infrastructure/**"
+      instructions: |
+        - Enforce fail-fast configuration with zero hardcoded fallback secrets, default URLs, or API keys.
+        - Enforce mTLS SPIFFE peer allow-listing on gRPC and templated route labels (zero UUIDs/identifiers) on Prometheus HTTP metrics.
+        - Ensure artifact download routes enforce strict filename allow-lists against path traversal.
+    - path: "migrations/**"
+      instructions: |
+        - Verify SQL migrations are idempotent, use BIGINT millicredits for credit ledgers, and never store plaintext credentials or production PII.
+    - path: ".github/workflows/**"
+      instructions: |
+        - Verify third-party GitHub Actions are pinned to full commit SHAs, workflow permissions are least-privilege, and shell steps avoid direct ${{ github.* }} interpolation inside run blocks.
+chat:
+  auto_reply: true
