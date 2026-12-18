@@ -1,0 +1,97 @@
+name: Build and push
+
+# Merge to main only. The image is built once here, scanned, and pushed as
+# ghcr.io/<owner>/<repo>:<git sha>. A release tag later promotes this exact digest — nothing is ever
+# built from a tag, so the artifact that was scanned is the artifact that runs.
+# (kinetix-infrastructure/docs/STAGING-DEPLOYMENT-PLAN.md §6)
+#
+# GitLab is not paired here on purpose: exactly one CI may build and deploy a release, and that is
+# GitHub (§6). The GitLab mirror verifies merge requests and pushes nothing.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-and-push-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Name the image
+        env:
+          REPO_NAME: ${{ github.repository }}
+        run: echo "IMAGE=ghcr.io/$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: prod
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          build-args: |
+            SERVICE_VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=prod
+          cache-to: type=gha,mode=max,scope=prod
+          provenance: false
+
+      - name: Scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}:${{ github.sha }}
+          scan-type: image
+          format: spdx-json
+          output: sbom.spdx.json
+          exit-code: "0"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sbom-${{ github.sha }}
+          path: sbom.spdx.json
+          retention-days: 30
+
+      - name: Push
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          docker push "$IMAGE:$SHA"
+          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$SHA" | cut -d@ -f2)"
+          {
+            echo "### Pushed"
+            echo ""
+            echo '```'
+            echo "$IMAGE:$SHA"
+            echo "$IMAGE@$digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

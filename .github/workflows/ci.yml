@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build dev toolchain image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: dev
+          load: true
+          push: false
+          tags: kinetix-quantum-service:dev
+          cache-from: type=gha,scope=dev
+          cache-to: type=gha,mode=max,scope=dev
+
+      - name: House-style and hexagonal boundary check
+        run: ./bin/dev python scripts/check_house_style.py
+
+      - name: Strict static typecheck (mypy --strict)
+        run: ./bin/dev python -m mypy domain application infrastructure tests scripts
+
+  test-and-migrations:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci-ephemeral-not-a-deployed-credential
+          POSTGRES_DB: kinetix_quantum_dev
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd="pg_isready -U ci -d kinetix_quantum_dev"
+          --health-interval=10s --health-timeout=5s --health-retries=5
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Build dev toolchain image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: dev
+          load: true
+          push: false
+          tags: kinetix-quantum-service:dev
+          cache-from: type=gha,scope=dev
+          cache-to: type=gha,mode=max,scope=dev
+
+      - name: Generate ephemeral test SPIFFE PKI
+        run: ./bin/test-pki
+
+      - name: Apply migrations to an empty database and verify idempotency
+        run: |
+          docker run --rm --network host \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/app" -w /app \
+            -e DATABASE_URL="postgresql://ci:ci-ephemeral-not-a-deployed-credential@127.0.0.1:5432/kinetix_quantum_dev" \
+            kinetix-quantum-service:dev \
+            python -m infrastructure.persistence.migrate
+          second_run="$(docker run --rm --network host \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/app" -w /app \
+            -e DATABASE_URL="postgresql://ci:ci-ephemeral-not-a-deployed-credential@127.0.0.1:5432/kinetix_quantum_dev" \
+            kinetix-quantum-service:dev \
+            python -m infrastructure.persistence.migrate 2>&1)"
+          printf '%s\n' "$second_run"
+          printf '%s\n' "$second_run" | grep -q "Applied 0 quantum database migrations"
+
+      - name: Run full pytest suite (unit, QDK simulator, mTLS SPIFFE, and Postgres persistence)
+        run: |
+          docker run --rm --network host \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "$PWD:/app" -w /app \
+            -e TEST_DATABASE_URL="postgresql://ci:ci-ephemeral-not-a-deployed-credential@127.0.0.1:5432/kinetix_quantum_dev" \
+            kinetix-quantum-service:dev \
+            python -m pytest -v --junitxml=report.xml
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: pytest-report
+          path: report.xml
+          retention-days: 7
+
+  build-prod:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Verify non-root production image builds
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          target: prod
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: kinetix-quantum-service:ci-prod
+          build-args: |
+            SERVICE_VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=prod
+          cache-to: type=gha,mode=max,scope=prod
+          provenance: false

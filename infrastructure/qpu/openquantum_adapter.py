@@ -107,6 +107,40 @@ class OpenQuantumQpuAdapter(QpuClientPort):
             scheduler.close()
             mgmt.close()
 
+    def wait_for_completion(
+        self,
+        openquantum_job_id: str,
+        timeout_seconds: int = 600,
+    ) -> QpuJobLookup:
+        auth = self._build_auth()
+        scheduler = SchedulerClient(auth=auth)
+        try:
+            completed = scheduler.wait_for_job(
+                job_id=openquantum_job_id,
+                timeout=timeout_seconds,
+                interval=5.0,
+                verbose=False,
+            )
+            raw_output = scheduler.download_job_output(completed)
+            counts = self._parse_counts(raw_output)
+            calibration_json: Optional[str] = None
+            if getattr(completed, "calibration_data_url", None):
+                raw_cal = scheduler.download_job_calibration(completed)
+                calibration_json = json.dumps(raw_cal, default=str)
+            return QpuJobLookup(
+                openquantum_job_id=str(completed.id),
+                name=str(completed.name or ""),
+                status=str(completed.status),
+                counts=counts,
+                calibration_json=calibration_json,
+            )
+        except (APIError, requests.RequestException, TimeoutError, RuntimeError) as exc:
+            raise QpuUnavailableError(
+                f"Open Quantum job completion wait failed: {exc}"
+            ) from exc
+        finally:
+            scheduler.close()
+
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:
         auth = self._build_auth()
         scheduler = SchedulerClient(auth=auth)

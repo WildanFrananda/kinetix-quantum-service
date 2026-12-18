@@ -1,0 +1,78 @@
+# Kinetix quantum CI — GitLab.
+#
+# PAIRED FILE: .github/workflows/ci.yml
+# GitHub Actions is the merge gate; GitLab mirrors merge requests and pushes nothing.
+
+include:
+  - project: 'WildanFrananda/kinetix-infrastructure'
+    ref: main
+    file: '/ci/service-ci.yml'
+
+stages:
+  - verify
+  - build
+  - test
+
+.python:
+  image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+  before_script:
+    - apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
+    - pip install --no-cache-dir --require-hashes -r requirements-dev.txt
+
+secret-scan:
+  extends: .secret-scan
+
+build-image:
+  extends: .build-image
+
+verify:
+  extends: .python
+  stage: verify
+  script:
+    - python scripts/check_house_style.py
+    - python -m mypy domain application infrastructure tests scripts
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+test-and-migrations:
+  extends: .python
+  stage: test
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    POSTGRES_USER: ci
+    POSTGRES_PASSWORD: ci-ephemeral-not-a-deployed-credential
+    POSTGRES_DB: kinetix_quantum_dev
+    POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+  script:
+    - export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
+    - export TEST_DATABASE_URL="${DATABASE_URL}"
+    - |
+      set -eu
+      out="tests/fixtures/pki"
+      rm -rf "$out"
+      mkdir -p "$out/ca" "$out/foreign-ca"
+      openssl req -x509 -newkey rsa:2048 -nodes -keyout "$out/ca/ca.key" -out "$out/ca/ca.crt" -days 2 -subj "/CN=Kinetix Quantum Test CA" >/dev/null 2>&1
+      openssl req -x509 -newkey rsa:2048 -nodes -keyout "$out/foreign-ca/ca.key" -out "$out/foreign-ca/ca.crt" -days 2 -subj "/CN=Foreign Mesh CA" >/dev/null 2>&1
+      issue_leaf() {
+        name="$1"; ca_dir="$2"; cn="$3"; san="$4"
+        mkdir -p "$out/$name"
+        printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=%s\n' "$san" > "$out/$name/ext.cnf"
+        openssl req -new -newkey rsa:2048 -nodes -keyout "$out/$name/tls.key" -out "$out/$name/tls.csr" -subj "/CN=$cn" >/dev/null 2>&1
+        openssl x509 -req -in "$out/$name/tls.csr" -CA "$out/$ca_dir/ca.crt" -CAkey "$out/$ca_dir/ca.key" -CAcreateserial -out "$out/$name/tls.crt" -days 2 -extfile "$out/$name/ext.cnf" >/dev/null 2>&1
+        cp "$out/$ca_dir/ca.crt" "$out/$name/ca.pem"
+        rm -f "$out/$name/tls.csr" "$out/$name/ext.cnf"
+      }
+      issue_leaf quantum ca kinetix-quantum-service "URI:spiffe://kinetix.local/service/quantum,DNS:localhost,IP:127.0.0.1"
+      issue_leaf edge ca kinetix-edge-service "URI:spiffe://kinetix.local/service/edge,DNS:localhost"
+      issue_leaf review ca kinetix-review-service "URI:spiffe://kinetix.local/service/review,DNS:localhost"
+      issue_leaf cn-only ca kinetix-edge-service "DNS:localhost"
+      issue_leaf foreign-edge foreign-ca kinetix-edge-service "URI:spiffe://kinetix.local/service/edge,DNS:localhost"
+    - python -m infrastructure.persistence.migrate
+    - python -m infrastructure.persistence.migrate 2>&1 | grep -q "Applied 0 quantum database migrations"
+    - python -m pytest -v
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

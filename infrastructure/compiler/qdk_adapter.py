@@ -11,6 +11,7 @@ from application.ports.local_simulator import (
     LocalSimulatorPort,
 )
 from domain.enums import OpenQasmVersion
+from domain.grover_promo_search import FaultTolerantResourceEstimate
 from infrastructure.compiler.qir_transpiler import QirBaseToOpenQasmTranspiler
 
 
@@ -56,14 +57,41 @@ class QdkLocalSimulatorAdapter(LocalSimulatorPort):
         started = time.perf_counter()
         raw_shots: Sequence[object] = qsharp.run(entrypoint, shots=shots)
         elapsed = time.perf_counter() - started
-        counts = self._aggregate_shots(raw_shots)
-        return LocalSimulationResult(counts=counts, duration_seconds=elapsed)
+        bitstrings = tuple(self._normalize_shot(shot) for shot in raw_shots)
+        counts: Dict[str, int] = {}
+        for bitstring in bitstrings:
+            counts[bitstring] = counts.get(bitstring, 0) + 1
+        return LocalSimulationResult(
+            counts=counts,
+            raw_bitstrings=bitstrings,
+            duration_seconds=elapsed,
+        )
+
+    def estimate_resources(
+        self,
+        entrypoint: str,
+    ) -> FaultTolerantResourceEstimate:
+        qsharp.init(project_root=str(self._project_root))
+        raw = qsharp.estimate(entrypoint)
+        logical = raw["logicalCounts"]
+        physical = raw["physicalCounts"]
+        return FaultTolerantResourceEstimate(
+            logical_qubits=int(logical.get("numQubits", 0)),
+            physical_qubits=int(physical.get("physicalQubits", 0)),
+            t_count=int(logical.get("tCount", 0)),
+            ccz_count=int(logical.get("cczCount", 0)),
+            rotation_count=int(logical.get("rotationCount", 0)),
+            measurement_count=int(logical.get("measurementCount", 0)),
+            runtime_nanoseconds=int(physical.get("runtime", 0)),
+            rqops=int(physical.get("rqops", 0)),
+        )
 
     def _hash_quantum_sources(self) -> str:
         digest = hashlib.sha256()
         src_dir = self._project_root / "src"
-        for qs_file in sorted(src_dir.glob("*.qs")):
-            digest.update(qs_file.name.encode("utf-8"))
+        for qs_file in sorted(src_dir.rglob("*.qs")):
+            rel_name = qs_file.relative_to(src_dir).as_posix()
+            digest.update(rel_name.encode("utf-8"))
             digest.update(qs_file.read_bytes())
         return digest.hexdigest()
 
