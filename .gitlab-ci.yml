@@ -17,7 +17,7 @@ stages:
   image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
   before_script:
     - apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
-    - pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
+    - pip install --no-cache-dir --require-hashes -r requirements-dev.txt
 
 secret-scan:
   extends: .secret-scan
@@ -46,9 +46,9 @@ test-and-migrations:
     POSTGRES_PASSWORD: ci-ephemeral-not-a-deployed-credential
     POSTGRES_DB: kinetix_quantum_dev
     POSTGRES_HOST_AUTH_METHOD: scram-sha-256
-    DATABASE_URL: postgresql://ci:ci-ephemeral-not-a-deployed-credential@postgres:5432/kinetix_quantum_dev
-    TEST_DATABASE_URL: postgresql://ci:ci-ephemeral-not-a-deployed-credential@postgres:5432/kinetix_quantum_dev
   script:
+    - export DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
+    - export TEST_DATABASE_URL="${DATABASE_URL}"
     - |
       set -eu
       out="tests/fixtures/pki"
