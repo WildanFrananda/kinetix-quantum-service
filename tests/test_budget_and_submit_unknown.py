@@ -234,8 +234,8 @@ def test_submit_timeout_transitions_to_submit_unknown_without_retry_and_reconcil
     assert qpu.submit_calls == 1
 
     window_before = budget_repo.get_or_create_active_window(clock.now())
-    assert window_before.millicredits_reserved == 1500
-    assert window_before.millicredits_spent == 0
+    assert window_before.millicredits_reserved == 0
+    assert window_before.millicredits_spent == 1000
 
     qpu.remote_jobs[f"kinetix-{job.job_id}"] = QpuJobLookup(
         openquantum_job_id="oq-recovered-99",

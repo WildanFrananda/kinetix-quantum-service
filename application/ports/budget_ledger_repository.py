@@ -36,3 +36,12 @@ class BudgetLedgerRepositoryPort(ABC):
         now: datetime,
     ) -> BudgetLedgerWindow:
         raise NotImplementedError
+
+    @abstractmethod
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        raise NotImplementedError

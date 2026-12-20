@@ -44,5 +44,17 @@ class QpuClientPort(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def wait_for_completion(
+        self,
+        openquantum_job_id: str,
+        timeout_seconds: int = 600,
+    ) -> QpuJobLookup:
+        raise NotImplementedError
+
+    @abstractmethod
+    def get_job_status(self, openquantum_job_id: str) -> QpuJobLookup:
+        raise NotImplementedError
+
+    @abstractmethod
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:
         raise NotImplementedError

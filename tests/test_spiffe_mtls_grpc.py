@@ -17,6 +17,7 @@ from domain.spiffe_policy import SpiffeAllowList
 from infrastructure.grpc.generated.quantum.v1 import quantum_pb2, quantum_pb2_grpc
 from infrastructure.grpc.grpc_server import QuantumGrpcServer
 from infrastructure.grpc.quantum_servicer import QuantumGrpcServicer
+from infrastructure.observability.prometheus_metrics import PrometheusMetricsSink
 from tests.fakes import (
     FakeClock,
     FakeLocalSimulator,
@@ -82,12 +83,14 @@ def test_mtls_spiffe_per_method_allow_list_enforced_over_wire() -> None:
             "quantum@grpc.health.v1.Health"
         ),
     )
+    prom_metrics = PrometheusMetricsSink(service_version="0.2.0-test")
     server = QuantumGrpcServer(
         host="127.0.0.1",
         port=0,
         pki_dir=_PKI_ROOT / "quantum",
         allow_list=allow_list,
         servicer=servicer,
+        metrics_sink=prom_metrics,
     )
     server.start()
     host, port = server.bound_address
@@ -111,6 +114,18 @@ def test_mtls_spiffe_per_method_allow_list_enforced_over_wire() -> None:
             )
             assert resp.job.status == quantum_pb2.JOB_STATUS_COMPLETED
             assert resp.job.outcome == quantum_pb2.JOB_OUTCOME_COMPLETED
+
+            with pytest.raises(grpc.RpcError) as bad_shots:
+                stub.SubmitJob(
+                    quantum_pb2.SubmitJobRequest(
+                        idempotency_key="grpc-edge-bad-shots",
+                        workload_type=quantum_pb2.WORKLOAD_TYPE_CALIBRATION_PROBE,
+                        execution_target=quantum_pb2.EXECUTION_TARGET_LOCAL_SIM,
+                        shots=0,
+                        requested_by="edge-bff",
+                    )
+                )
+            assert bad_shots.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
             with pytest.raises(grpc.RpcError) as denied_method:
                 stub.ListJobs(quantum_pb2.ListJobsRequest(limit=5))
@@ -136,5 +151,18 @@ def test_mtls_spiffe_per_method_allow_list_enforced_over_wire() -> None:
                     timeout=3.0,
                 )
             assert foreign_err.value.code() == grpc.StatusCode.UNAVAILABLE
+
+        metrics_output = prom_metrics.render_latest().decode("utf-8")
+        assert (
+            'grpc_code="OK",method="/quantum.v1.QuantumService/GetBudgetSummary"'
+            in metrics_output
+        )
+        assert (
+            'grpc_code="INVALID_ARGUMENT",method="/quantum.v1.QuantumService/SubmitJob"'
+            in metrics_output
+        )
+        assert 'grpc_code="PERMISSION_DENIED"' in metrics_output
+        assert 'grpc_code="UNAUTHENTICATED"' in metrics_output
+        assert 'grpc_code="INTERNAL"' not in metrics_output
     finally:
         server.stop(grace_seconds=2)

@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 
+from domain.backend_health import BackendHealthRecord
 from domain.budget_ledger import BudgetLedgerWindow
 from domain.enums import ExecutionTarget, JobOutcome, WorkloadType
 
@@ -25,4 +26,8 @@ class MetricsSinkPort(ABC):
 
     @abstractmethod
     def record_budget_window(self, window: BudgetLedgerWindow) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def record_backend_health(self, record: BackendHealthRecord) -> None:
         raise NotImplementedError

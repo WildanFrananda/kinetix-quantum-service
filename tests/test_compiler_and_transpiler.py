@@ -14,7 +14,7 @@ def test_qdk_adapter_compiles_and_simulates_bell_circuit() -> None:
         transpiler=QirBaseToOpenQasmTranspiler(),
     )
     bundle = adapter.compile_entrypoint(
-        "Kinetix.Quantum.BellState()",
+        "Kinetix.Quantum.Workloads.BellProbe()",
         version=OpenQasmVersion.V2_0,
     )
 
@@ -24,8 +24,9 @@ def test_qdk_adapter_compiles_and_simulates_bell_circuit() -> None:
     assert "h q[0];" in bundle.qasm
     assert "cx q[0], q[1];" in bundle.qasm
 
-    sim = adapter.simulate_entrypoint("Kinetix.Quantum.BellState()", shots=256)
+    sim = adapter.simulate_entrypoint("Kinetix.Quantum.Workloads.BellProbe()", shots=256)
     assert sum(sim.counts.values()) == 256
+    assert len(sim.raw_bitstrings) == 256
     assert set(sim.counts.keys()).issubset({"00", "11"})
 
 

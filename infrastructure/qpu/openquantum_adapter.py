@@ -1,4 +1,5 @@
 import json
+import time
 from typing import Dict, Optional
 
 import requests
@@ -18,6 +19,10 @@ from application.ports.qpu_client import (
     QpuSubmissionReceipt,
 )
 from domain.errors import QpuUnavailableError, SubmitUnknownError
+
+_TERMINAL_FAILURE_STATUSES = frozenset({"failed", "canceled", "cancelled"})
+_DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 30.0
+_MAX_LIST_PAGES = 100
 
 
 class OpenQuantumQpuAdapter(QpuClientPort):
@@ -107,38 +112,151 @@ class OpenQuantumQpuAdapter(QpuClientPort):
             scheduler.close()
             mgmt.close()
 
+    def wait_for_completion(
+        self,
+        openquantum_job_id: str,
+        timeout_seconds: int = 600,
+    ) -> QpuJobLookup:
+        auth = self._build_auth()
+        scheduler = SchedulerClient(auth=auth)
+        deadline = time.monotonic() + float(max(1, timeout_seconds))
+        try:
+            completed = scheduler.wait_for_job(
+                job_id=openquantum_job_id,
+                timeout=timeout_seconds,
+                interval=5.0,
+                verbose=False,
+                raise_on_failure=False,
+            )
+            return self._build_lookup_from_job(
+                item=completed,
+                fallback_name="",
+                deadline=deadline,
+            )
+        except (
+            APIError,
+            requests.RequestException,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            raise QpuUnavailableError(
+                f"Open Quantum job completion wait failed: {exc}"
+            ) from exc
+        finally:
+            scheduler.close()
+
+    def get_job_status(self, openquantum_job_id: str) -> QpuJobLookup:
+        auth = self._build_auth()
+        scheduler = SchedulerClient(auth=auth)
+        deadline = time.monotonic() + _DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+        try:
+            item = scheduler.get_job(openquantum_job_id)
+            return self._build_lookup_from_job(
+                item=item,
+                fallback_name="",
+                deadline=deadline,
+            )
+        except (
+            APIError,
+            requests.RequestException,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
+            raise QpuUnavailableError(
+                f"Open Quantum job status lookup failed: {exc}"
+            ) from exc
+        finally:
+            scheduler.close()
+
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:
         auth = self._build_auth()
         scheduler = SchedulerClient(auth=auth)
+        deadline = time.monotonic() + _DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
         try:
-            page = scheduler.list_jobs(limit=50)
-            jobs = getattr(page, "jobs", getattr(page, "items", []))
-            for item in jobs:
-                if str(getattr(item, "name", "")) != job_name:
-                    continue
-                status = str(getattr(item, "status", ""))
-                counts: Optional[Dict[str, int]] = None
-                calibration_json: Optional[str] = None
-                if status.lower() == "completed":
-                    raw_output = scheduler.download_job_output(item)
-                    counts = self._parse_counts(raw_output)
-                    if getattr(item, "calibration_data_url", None):
-                        raw_cal = scheduler.download_job_calibration(item)
-                        calibration_json = json.dumps(raw_cal, default=str)
-                return QpuJobLookup(
-                    openquantum_job_id=str(item.id),
-                    name=job_name,
-                    status=status,
-                    counts=counts,
-                    calibration_json=calibration_json,
-                )
+            for _ in range(_MAX_LIST_PAGES):
+                page = scheduler.list_jobs(limit=50, cursor=cursor)
+                jobs = getattr(page, "jobs", getattr(page, "items", []))
+                for item in jobs:
+                    if str(getattr(item, "name", "")) != job_name:
+                        continue
+                    return self._build_lookup_from_job(
+                        item=item,
+                        fallback_name=job_name,
+                        deadline=deadline,
+                    )
+                pagination = getattr(page, "pagination", None)
+                next_cursor = getattr(pagination, "next_cursor", None)
+                if not isinstance(next_cursor, str) or not next_cursor:
+                    break
+                if next_cursor in seen_cursors:
+                    break
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
             return None
-        except (APIError, requests.RequestException, TimeoutError, RuntimeError) as exc:
+        except (
+            APIError,
+            requests.RequestException,
+            TimeoutError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
             raise QpuUnavailableError(
                 f"Open Quantum reconciliation lookup failed: {exc}"
             ) from exc
         finally:
             scheduler.close()
+
+    def _build_lookup_from_job(
+        self,
+        item: object,
+        fallback_name: str,
+        deadline: float,
+    ) -> QpuJobLookup:
+        job_id = str(getattr(item, "id", ""))
+        name = str(getattr(item, "name", None) or fallback_name)
+        status = str(getattr(item, "status", ""))
+        status_lower = status.lower()
+        if status_lower in _TERMINAL_FAILURE_STATUSES:
+            return QpuJobLookup(
+                openquantum_job_id=job_id,
+                name=name,
+                status=status,
+                counts=None,
+                calibration_json=None,
+            )
+
+        counts: Optional[Dict[str, int]] = None
+        calibration_json: Optional[str] = None
+        if status_lower == "completed":
+            output_url = getattr(item, "output_data_url", None)
+            if isinstance(output_url, str) and output_url:
+                raw_output = self._download_json(output_url, deadline)
+                counts = self._parse_counts(raw_output)
+            cal_url = getattr(item, "calibration_data_url", None)
+            if isinstance(cal_url, str) and cal_url:
+                raw_cal = self._download_json(cal_url, deadline)
+                calibration_json = json.dumps(raw_cal, default=str)
+
+        return QpuJobLookup(
+            openquantum_job_id=job_id,
+            name=name,
+            status=status,
+            counts=counts,
+            calibration_json=calibration_json,
+        )
+
+    def _download_json(self, url: str, deadline: float) -> object:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError("Timed out before downloading QPU job artifact")
+        resp = requests.get(url, timeout=remaining)
+        resp.raise_for_status()
+        parsed: object = resp.json()
+        return parsed
 
     def _build_auth(self) -> ClientCredentialsAuth:
         return ClientCredentialsAuth(

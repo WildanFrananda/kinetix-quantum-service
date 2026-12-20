@@ -130,6 +130,25 @@ class PostgresBudgetLedgerRepository(BudgetLedgerRepositoryPort):
             conn.commit()
         return updated
 
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        with self._db.connect() as conn:
+            with conn.cursor() as cur:
+                window = self._lock_window(cur, window_id)
+                updated = window.refund(spent_millicredits)
+                cur.execute(
+                    "UPDATE quantum_budget_ledger SET "
+                    "millicredits_spent = %s, updated_at = %s "
+                    "WHERE window_id = %s",
+                    (updated.millicredits_spent, now, window_id),
+                )
+            conn.commit()
+        return updated
+
     def _lock_window(self, cur: object, window_id: str) -> BudgetLedgerWindow:
         execute_fn = getattr(cur, "execute")
         fetchone_fn = getattr(cur, "fetchone")

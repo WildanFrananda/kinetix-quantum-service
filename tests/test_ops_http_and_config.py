@@ -90,6 +90,11 @@ def test_ops_http_server_exposes_health_readiness_and_prometheus_metrics() -> No
         with urllib.request.urlopen(f"{base_url}/metrics", timeout=3) as resp:
             assert resp.status == 200
             text = resp.read().decode("utf-8")
-            assert 'kinetix_build_info{service="quantum",version="0.1.0-test"} 1.0' in text
+            assert (
+                'kinetix_build_info{service="kinetix-quantum-service",version="0.1.0-test"} 1.0'
+                in text
+            )
+            assert 'kinetix_http_requests_total{method="GET",route="/health",status="200"}' in text
+            assert 'kinetix_http_request_duration_seconds_count{method="GET",route="/health"}' in text
     finally:
         server.stop()

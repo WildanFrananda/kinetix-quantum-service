@@ -1,0 +1,89 @@
+name: Release
+
+# Creating a tag is what starts a deploy (kinetix-infrastructure/docs/STAGING-DEPLOYMENT-PLAN.md §6).
+#
+# This workflow builds nothing. The merge to main already built, scanned and pushed
+# ghcr.io/<owner>/<repo>:<git sha>; a release only points vX.Y.Z at that same digest and asks
+# kinetix-infrastructure to deploy it.
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Name the image
+        env:
+          REPO_NAME: ${{ github.repository }}
+        run: echo "IMAGE=ghcr.io/$(printf '%s' "$REPO_NAME" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
+      - name: The tag must be semver
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          printf '%s\n' "$REF_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            || { echo "release tags are vMAJOR.MINOR.PATCH; got $REF_NAME"; exit 1; }
+
+      - name: The tagged commit must be reachable from main
+        run: |
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main \
+            || { echo "$GITHUB_SHA is not on main — cut releases from main only"; exit 1; }
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Find the image this commit produced
+        id: image
+        run: |
+          if ! digest="$(docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" --format '{{ .Manifest.Digest }}' 2>/dev/null)"; then
+            echo "no image for $GITHUB_SHA — the merge build must be green before a tag can be released"
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Point the release tag at that digest
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "$IMAGE:$REF_NAME" \
+            "$IMAGE@$IMAGE_DIGEST"
+
+      - name: Ask kinetix-infrastructure to deploy it
+        env:
+          GH_TOKEN: ${{ secrets.KINETIX_DISPATCH_TOKEN }}
+          SERVICE_NAME: ${{ github.event.repository.name }}
+          REF_NAME: ${{ github.ref_name }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "KINETIX_DISPATCH_TOKEN resolved to an empty value."
+            echo "Re-set KINETIX_DISPATCH_TOKEN per docs/DISPATCH-TOKEN.md before tagging a release."
+            exit 1
+          fi
+          jq -n \
+            --arg service "$SERVICE_NAME" \
+            --arg tag "$REF_NAME" \
+            --arg digest "$IMAGE_DIGEST" \
+            '{event_type: "deploy", client_payload: {service: $service, tag: $tag, digest: $digest}}' \
+          | gh api "repos/$REPO_OWNER/kinetix-infrastructure/dispatches" --input -

@@ -5,6 +5,7 @@ from application.ports.artifact_store import ArtifactStorePort
 from application.ports.backend_health_repository import BackendHealthRepositoryPort
 from application.ports.budget_ledger_repository import BudgetLedgerRepositoryPort
 from application.ports.clock import ClockPort
+from application.ports.frozen_angle_repository import FrozenAngleRepositoryPort
 from application.ports.job_repository import JobRepositoryPort
 from application.ports.local_simulator import (
     CompiledCircuitBundle,
@@ -28,6 +29,8 @@ from domain.enums import (
     WorkloadType,
 )
 from domain.errors import QpuUnavailableError, SubmitUnknownError
+from domain.frozen_angles import FrozenQaoaAngles
+from domain.grover_promo_search import FaultTolerantResourceEstimate
 from domain.quantum_job import QuantumJob
 
 
@@ -144,6 +147,16 @@ class InMemoryBudgetLedgerRepository(BudgetLedgerRepositoryPort):
         self._windows[window_id] = updated
         return updated
 
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        updated = self._windows[window_id].refund(spent_millicredits)
+        self._windows[window_id] = updated
+        return updated
+
 
 class InMemoryBackendHealthRepository(BackendHealthRepositoryPort):
     def __init__(self) -> None:
@@ -159,6 +172,28 @@ class InMemoryBackendHealthRepository(BackendHealthRepositoryPort):
         ]
 
 
+class InMemoryFrozenAngleRepository(FrozenAngleRepositoryPort):
+    def __init__(self) -> None:
+        self._items: List[FrozenQaoaAngles] = []
+
+    def save(self, angles: FrozenQaoaAngles) -> None:
+        self._items.append(angles)
+
+    def get_latest(
+        self,
+        workload_key: str,
+        depth_p: int,
+    ) -> Optional[FrozenQaoaAngles]:
+        matches = [
+            item
+            for item in self._items
+            if item.workload_key == workload_key and item.depth_p == depth_p
+        ]
+        if not matches:
+            return None
+        return matches[-1]
+
+
 class InMemoryArtifactStore(ArtifactStorePort):
     def __init__(self) -> None:
         self.objects: Dict[str, str] = {}
@@ -169,6 +204,9 @@ class InMemoryArtifactStore(ArtifactStorePort):
 
     def get_text(self, key: str) -> str:
         return self.objects[key]
+
+    def list_keys(self, prefix: str) -> List[str]:
+        return sorted(key for key in self.objects if key.startswith(prefix))
 
 
 class FakeLocalSimulator(LocalSimulatorPort):
@@ -196,9 +234,26 @@ class FakeLocalSimulator(LocalSimulatorPort):
         shots: int,
     ) -> LocalSimulationResult:
         half = shots // 2
+        bitstrings = tuple(["00"] * half + ["11"] * (shots - half))
         return LocalSimulationResult(
             counts={"00": half, "11": shots - half},
+            raw_bitstrings=bitstrings,
             duration_seconds=0.012,
+        )
+
+    def estimate_resources(
+        self,
+        entrypoint: str,
+    ) -> FaultTolerantResourceEstimate:
+        return FaultTolerantResourceEstimate(
+            logical_qubits=8,
+            physical_qubits=50000,
+            t_count=100,
+            ccz_count=20,
+            rotation_count=0,
+            measurement_count=3,
+            runtime_nanoseconds=1000000,
+            rqops=500000,
         )
 
 
@@ -247,6 +302,38 @@ class FakeQpuClient(QpuClientPort):
             status="Queued",
         )
 
+    def wait_for_completion(
+        self,
+        openquantum_job_id: str,
+        timeout_seconds: int = 600,
+    ) -> QpuJobLookup:
+        if self.lookup_unavailable:
+            raise QpuUnavailableError("Open Quantum wait_for_completion unavailable")
+        for lookup in self.remote_jobs.values():
+            if lookup.openquantum_job_id == openquantum_job_id:
+                return lookup
+        return QpuJobLookup(
+            openquantum_job_id=openquantum_job_id,
+            name=openquantum_job_id,
+            status="Completed",
+            counts={"00": 128, "11": 128},
+            calibration_json='{"backend":"fake"}',
+        )
+
+    def get_job_status(self, openquantum_job_id: str) -> QpuJobLookup:
+        if self.lookup_unavailable:
+            raise QpuUnavailableError("Open Quantum get_job unavailable")
+        for lookup in self.remote_jobs.values():
+            if lookup.openquantum_job_id == openquantum_job_id:
+                return lookup
+        return QpuJobLookup(
+            openquantum_job_id=openquantum_job_id,
+            name=openquantum_job_id,
+            status="Running",
+            counts=None,
+            calibration_json=None,
+        )
+
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:
         if self.lookup_unavailable:
             raise QpuUnavailableError("Open Quantum list_jobs unavailable")
@@ -258,6 +345,7 @@ class FakeMetricsSink(MetricsSinkPort):
         self.outcomes: List[JobOutcome] = []
         self.sim_durations: List[float] = []
         self.last_window: Optional[BudgetLedgerWindow] = None
+        self.last_health: Optional[BackendHealthRecord] = None
 
     def record_job_outcome(
         self,
@@ -277,3 +365,6 @@ class FakeMetricsSink(MetricsSinkPort):
 
     def record_budget_window(self, window: BudgetLedgerWindow) -> None:
         self.last_window = window
+
+    def record_backend_health(self, record: BackendHealthRecord) -> None:
+        self.last_health = record
