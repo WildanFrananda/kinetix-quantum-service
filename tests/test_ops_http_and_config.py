@@ -96,5 +96,9 @@ def test_ops_http_server_exposes_health_readiness_and_prometheus_metrics() -> No
             )
             assert 'kinetix_http_requests_total{method="GET",route="/health",status="200"}' in text
             assert 'kinetix_http_request_duration_seconds_count{method="GET",route="/health"}' in text
+            assert (
+                'kinetix_grpc_server_calls_total{grpc_code="OK",method="/grpc.health.v1.Health/Check"} 0.0'
+                in text
+            )
     finally:
         server.stop()
