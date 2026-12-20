@@ -26,11 +26,10 @@ class QuantumGrpcServer:
         max_workers: int = 8,
         metrics_sink: Optional[PrometheusMetricsSink] = None,
     ) -> None:
-        interceptors: List[grpc.ServerInterceptor[object, object]] = [
-            SpiffePeerAuthorizationInterceptor(allow_list)
-        ]
+        interceptors: List[grpc.ServerInterceptor[object, object]] = []
         if metrics_sink is not None:
             interceptors.append(GrpcMetricsInterceptor(metrics_sink))
+        interceptors.append(SpiffePeerAuthorizationInterceptor(allow_list))
         self._server = grpc.server(
             futures.ThreadPoolExecutor(max_workers=max_workers),
             interceptors=interceptors,

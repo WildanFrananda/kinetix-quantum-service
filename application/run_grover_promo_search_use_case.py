@@ -29,6 +29,9 @@ from domain.grover_promo_search import (
 )
 from domain.quantum_job import QuantumJob
 
+_MAX_CLASSICAL_BASELINE_PROMOS = 20
+_TERMINAL_FAILURE_STATUSES = frozenset({"failed", "canceled", "cancelled"})
+
 
 class RunGroverPromoSearchUseCase:
     def __init__(
@@ -54,11 +57,34 @@ class RunGroverPromoSearchUseCase:
 
     def execute_for_job(self, job: QuantumJob) -> QuantumJob:
         problem = PromoStackProblem.from_payload_json(job.anonymized_payload_json)
+        if job.execution_target is ExecutionTarget.LOCAL_SIM:
+            try:
+                QuantumJob.validate_local_sim_qubits(
+                    problem.total_qubits_required,
+                    self._max_local_sim_qubits,
+                )
+            except QubitLimitExceededError as exc:
+                return self._fail_qubit_limit(
+                    job,
+                    "LOCAL_SIM_QUBIT_LIMIT_EXCEEDED",
+                    str(exc),
+                )
+
+        if problem.num_promos > _MAX_CLASSICAL_BASELINE_PROMOS:
+            return self._fail_qubit_limit(
+                job,
+                "QUBIT_LIMIT_EXCEEDED",
+                (
+                    f"num_promos {problem.num_promos} exceeds classical baseline cap "
+                    f"{_MAX_CLASSICAL_BASELINE_PROMOS}"
+                ),
+            )
+
         baseline = self._evaluator.solve_classical_baseline(problem)
         iterations = (
             problem.iterations
             if problem.iterations is not None
-            else max(1, baseline.optimal_iterations)
+            else baseline.optimal_iterations
         )
         entrypoint = self._evaluator.build_qsharp_entrypoint(problem, iterations)
 
@@ -66,6 +92,28 @@ class RunGroverPromoSearchUseCase:
             return self._run_local(job, problem, baseline, iterations, entrypoint)
 
         return self._run_real_qpu(job, problem, baseline, iterations, entrypoint)
+
+    def _fail_qubit_limit(
+        self,
+        job: QuantumJob,
+        error_code: str,
+        message: str,
+    ) -> QuantumJob:
+        failed = job.transition(
+            next_status=JobStatus.FAILED,
+            updated_at=self._clock.now(),
+            outcome=JobOutcome.FAILED,
+            error_code=error_code,
+            error_message=message,
+        )
+        self._job_repo.save(failed)
+        self._metrics.record_job_outcome(
+            failed.workload_type,
+            failed.execution_target,
+            failed.backend_class_id,
+            failed.outcome,
+        )
+        return failed
 
     def _run_local(
         self,
@@ -75,28 +123,6 @@ class RunGroverPromoSearchUseCase:
         iterations: int,
         entrypoint: str,
     ) -> QuantumJob:
-        try:
-            QuantumJob.validate_local_sim_qubits(
-                problem.total_qubits_required,
-                self._max_local_sim_qubits,
-            )
-        except QubitLimitExceededError as exc:
-            failed = job.transition(
-                next_status=JobStatus.FAILED,
-                updated_at=self._clock.now(),
-                outcome=JobOutcome.FAILED,
-                error_code="LOCAL_SIM_QUBIT_LIMIT_EXCEEDED",
-                error_message=str(exc),
-            )
-            self._job_repo.save(failed)
-            self._metrics.record_job_outcome(
-                failed.workload_type,
-                failed.execution_target,
-                failed.backend_class_id,
-                failed.outcome,
-            )
-            return failed
-
         sim = self._local_simulator.simulate_entrypoint(
             entrypoint=entrypoint,
             shots=job.shots,
@@ -256,24 +282,53 @@ class RunGroverPromoSearchUseCase:
             )
             return exceeded
 
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.ll",
-            bundle.qir_ll,
-            "text/plain",
-        )
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.qasm",
-            bundle.qasm,
-            "text/plain",
-        )
-
-        quoted_job = job.transition(
-            next_status=JobStatus.QUOTED,
-            updated_at=self._clock.now(),
-            quoted_millicredits=quote.quoted_millicredits,
-            qs_sha256=bundle.qs_sha256,
-        )
-        self._job_repo.save(quoted_job)
+        try:
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.ll",
+                bundle.qir_ll,
+                "text/plain",
+            )
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.qasm",
+                bundle.qasm,
+                "text/plain",
+            )
+            quoted_job = job.transition(
+                next_status=JobStatus.QUOTED,
+                updated_at=self._clock.now(),
+                quoted_millicredits=quote.quoted_millicredits,
+                qs_sha256=bundle.qs_sha256,
+            )
+            self._job_repo.save(quoted_job)
+            committed = self._budget_repo.commit_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                actual_spent_millicredits=quote.quoted_millicredits,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(committed)
+        except Exception as exc:
+            released = self._budget_repo.release_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(released)
+            failed = job.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="PRE_SUBMISSION_ERROR",
+                error_message=str(exc),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
 
         try:
             receipt = self._qpu_client.submit_prepared(quote)
@@ -282,6 +337,7 @@ class RunGroverPromoSearchUseCase:
                 next_status=JobStatus.SUBMIT_UNKNOWN,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.SUBMIT_UNKNOWN,
+                spent_millicredits=quote.quoted_millicredits,
                 error_code="SUBMIT_UNKNOWN",
                 error_message=str(exc),
             )
@@ -294,16 +350,17 @@ class RunGroverPromoSearchUseCase:
             )
             return unknown
         except QpuUnavailableError as exc:
-            released = self._budget_repo.release_millicredits(
+            refunded = self._budget_repo.refund_millicredits(
                 window_id=window.window_id,
-                reserved_millicredits=job.max_millicredits_limit,
+                spent_millicredits=quote.quoted_millicredits,
                 now=self._clock.now(),
             )
-            self._metrics.record_budget_window(released)
+            self._metrics.record_budget_window(refunded)
             unavailable = quoted_job.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
+                spent_millicredits=0,
                 error_code="QPU_UNAVAILABLE",
                 error_message=str(exc),
             )
@@ -316,19 +373,17 @@ class RunGroverPromoSearchUseCase:
             )
             return unavailable
 
-        committed = self._budget_repo.commit_millicredits(
-            window_id=window.window_id,
-            reserved_millicredits=job.max_millicredits_limit,
-            actual_spent_millicredits=quote.quoted_millicredits,
-            now=self._clock.now(),
-        )
-        self._metrics.record_budget_window(committed)
-
         submitted = quoted_job.transition(
             next_status=JobStatus.SUBMITTED,
             updated_at=self._clock.now(),
             spent_millicredits=quote.quoted_millicredits,
             openquantum_job_id=receipt.openquantum_job_id,
+            metrics_json=json.dumps(
+                {
+                    "iterations": iterations,
+                    "openquantum_job_id": receipt.openquantum_job_id,
+                }
+            ),
         )
         self._job_repo.save(submitted)
 
@@ -348,15 +403,38 @@ class RunGroverPromoSearchUseCase:
             self._job_repo.save(deferred)
             return deferred
 
-        if lookup.counts is None:
+        if lookup.status.lower() in _TERMINAL_FAILURE_STATUSES:
+            failed = submitted.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="QPU_JOB_FAILED",
+                error_message=f"Remote QPU Grover job ended with status {lookup.status}",
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
+
+        if lookup.counts is None or sum(lookup.counts.values()) <= 0:
             failed = submitted.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
                 error_code="QPU_RESULT_UNAVAILABLE",
-                error_message="Completed QPU Grover job returned no counts",
+                error_message="Completed QPU Grover job returned empty shot counts",
             )
             self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
             return failed
 
         resource_estimate: Optional[FaultTolerantResourceEstimate] = None

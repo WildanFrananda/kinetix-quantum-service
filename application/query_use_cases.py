@@ -12,12 +12,26 @@ from domain.enums import JobStatus, WorkloadType
 from domain.errors import ArtifactNotFoundError, JobNotFoundError
 from domain.quantum_job import QuantumJob
 
+_CALIBRATION_LABELS = (
+    "bell",
+    "ghz4",
+    "chsh_ab",
+    "chsh_ab_prime",
+    "chsh_a_prime_b",
+    "chsh_a_prime_b_prime",
+)
 _ALLOWED_ARTIFACT_CONTENT_TYPES: Dict[str, str] = {
     "circuit.qasm": "text/plain; charset=utf-8",
     "circuit.ll": "text/plain; charset=utf-8",
     "source.qs": "text/plain; charset=utf-8",
     "result.json": "application/json; charset=utf-8",
     "calibration.json": "application/json; charset=utf-8",
+    **{f"{label}.qasm": "text/plain; charset=utf-8" for label in _CALIBRATION_LABELS},
+    **{f"{label}.ll": "text/plain; charset=utf-8" for label in _CALIBRATION_LABELS},
+    **{
+        f"{label}_calibration.json": "application/json; charset=utf-8"
+        for label in _CALIBRATION_LABELS
+    },
 }
 
 
@@ -107,3 +121,20 @@ class GetQuantumArtifactUseCase:
             content_type=content_type,
             content=content,
         )
+
+    def list_available(self, job: QuantumJob) -> List[str]:
+        prefix = job.artifact_prefix.rstrip("/")
+        if not prefix:
+            return []
+        key_prefix = f"{prefix}/"
+        stored_keys = self._artifact_store.list_keys(key_prefix)
+        present: List[str] = []
+        for key in stored_keys:
+            if not key.startswith(key_prefix):
+                continue
+            name = key[len(key_prefix) :]
+            if "/" in name:
+                continue
+            if name in _ALLOWED_ARTIFACT_CONTENT_TYPES:
+                present.append(name)
+        return present

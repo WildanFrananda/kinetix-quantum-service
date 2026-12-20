@@ -147,6 +147,16 @@ class InMemoryBudgetLedgerRepository(BudgetLedgerRepositoryPort):
         self._windows[window_id] = updated
         return updated
 
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        updated = self._windows[window_id].refund(spent_millicredits)
+        self._windows[window_id] = updated
+        return updated
+
 
 class InMemoryBackendHealthRepository(BackendHealthRepositoryPort):
     def __init__(self) -> None:
@@ -194,6 +204,9 @@ class InMemoryArtifactStore(ArtifactStorePort):
 
     def get_text(self, key: str) -> str:
         return self.objects[key]
+
+    def list_keys(self, prefix: str) -> List[str]:
+        return sorted(key for key in self.objects if key.startswith(prefix))
 
 
 class FakeLocalSimulator(LocalSimulatorPort):
@@ -294,6 +307,8 @@ class FakeQpuClient(QpuClientPort):
         openquantum_job_id: str,
         timeout_seconds: int = 600,
     ) -> QpuJobLookup:
+        if self.lookup_unavailable:
+            raise QpuUnavailableError("Open Quantum wait_for_completion unavailable")
         for lookup in self.remote_jobs.values():
             if lookup.openquantum_job_id == openquantum_job_id:
                 return lookup
@@ -303,6 +318,20 @@ class FakeQpuClient(QpuClientPort):
             status="Completed",
             counts={"00": 128, "11": 128},
             calibration_json='{"backend":"fake"}',
+        )
+
+    def get_job_status(self, openquantum_job_id: str) -> QpuJobLookup:
+        if self.lookup_unavailable:
+            raise QpuUnavailableError("Open Quantum get_job unavailable")
+        for lookup in self.remote_jobs.values():
+            if lookup.openquantum_job_id == openquantum_job_id:
+                return lookup
+        return QpuJobLookup(
+            openquantum_job_id=openquantum_job_id,
+            name=openquantum_job_id,
+            status="Running",
+            counts=None,
+            calibration_json=None,
         )
 
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:

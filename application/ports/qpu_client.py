@@ -52,5 +52,9 @@ class QpuClientPort(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def get_job_status(self, openquantum_job_id: str) -> QpuJobLookup:
+        raise NotImplementedError
+
+    @abstractmethod
     def find_submitted_job_by_name(self, job_name: str) -> Optional[QpuJobLookup]:
         raise NotImplementedError

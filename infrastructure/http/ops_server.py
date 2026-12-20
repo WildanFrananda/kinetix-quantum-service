@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 import time
 from http import HTTPStatus
@@ -10,6 +11,7 @@ from infrastructure.http.quantum_http_api import HttpResponse, QuantumHttpRouter
 from infrastructure.observability.prometheus_metrics import PrometheusMetricsSink
 
 _MAX_BODY_BYTES = 1_048_576
+_LOGGER = logging.getLogger(__name__)
 
 
 class OpsHttpServer:
@@ -123,7 +125,21 @@ class OpsHttpServer:
                     return
 
                 if api_router is not None:
-                    response = api_router.handle_get(path, parsed.query)
+                    try:
+                        response = api_router.handle_get(path, parsed.query)
+                    except Exception:
+                        _LOGGER.exception("Unhandled error serving GET %s", path)
+                        self._finish(
+                            "GET",
+                            HttpResponse(
+                                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                                content_type="application/json; charset=utf-8",
+                                body=b'{"error":"internal_error","message":"Internal server error"}',
+                                route_template="/error",
+                            ),
+                            started,
+                        )
+                        return
                     if response is not None:
                         self._finish("GET", response, started)
                         return
@@ -178,7 +194,21 @@ class OpsHttpServer:
                 )
                 if api_router is not None:
                     header_map = {str(k): str(v) for k, v in self.headers.items()}
-                    response = api_router.handle_post(path, raw_body, header_map)
+                    try:
+                        response = api_router.handle_post(path, raw_body, header_map)
+                    except Exception:
+                        _LOGGER.exception("Unhandled error serving POST %s", path)
+                        self._finish(
+                            "POST",
+                            HttpResponse(
+                                status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                                content_type="application/json; charset=utf-8",
+                                body=b'{"error":"internal_error","message":"Internal server error"}',
+                                route_template="/error",
+                            ),
+                            started,
+                        )
+                        return
                     if response is not None:
                         self._finish("POST", response, started)
                         return

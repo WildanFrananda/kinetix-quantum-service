@@ -36,6 +36,20 @@ class WarehouseWaveProblem:
             raise QuantumDomainError("QAOA depth_p must be between 1 and 4")
         if self.same_zone_affinity < 0.0 or self.balance_penalty < 0.0:
             raise QuantumDomainError("Weights must be non-negative")
+        if self.coupling_edges is not None:
+            num_tasks = len(self.tasks)
+            for edge in self.coupling_edges:
+                if len(edge) != 2:
+                    raise QuantumDomainError("Each coupling edge must be a 2-element pair")
+                left, right = edge
+                if left < 0 or left >= num_tasks or right < 0 or right >= num_tasks:
+                    raise QuantumDomainError(
+                        f"Coupling edge out of range: ({left}, {right})"
+                    )
+                if left == right:
+                    raise QuantumDomainError(
+                        f"Coupling edge must connect distinct tasks: ({left}, {right})"
+                    )
 
     def to_ising_hamiltonian(self) -> IsingHamiltonian:
         n = len(self.tasks)
@@ -64,38 +78,84 @@ class WarehouseWaveProblem:
     def from_payload_json(cls, payload_json: str) -> "WarehouseWaveProblem":
         if not payload_json.strip():
             return cls.default_six_task_problem()
-        parsed = json.loads(payload_json)
+        try:
+            parsed = json.loads(payload_json)
+        except json.JSONDecodeError as exc:
+            raise QuantumDomainError(f"Invalid Warehouse QAOA payload JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise QuantumDomainError("Warehouse QAOA payload must be a JSON object")
+
+        default_problem = cls.default_six_task_problem()
         raw_tasks = parsed.get("tasks")
-        if not isinstance(raw_tasks, list) or len(raw_tasks) < 2:
-            return cls.default_six_task_problem()
-        tasks: List[FulfillmentTaskNode] = []
-        for idx, item in enumerate(raw_tasks):
-            if not isinstance(item, dict):
-                raise QuantumDomainError("Each task must be an object")
-            tasks.append(
-                FulfillmentTaskNode(
-                    task_index=int(item.get("task_index", idx)),
-                    zone_id=int(item.get("zone_id", 0)),
-                    urgency_bias=float(item.get("urgency_bias", 0.0)),
+        tasks: Tuple[FulfillmentTaskNode, ...]
+        default_edges: Optional[Tuple[Tuple[int, int], ...]]
+        default_key: str
+
+        if raw_tasks is None:
+            tasks = default_problem.tasks
+            default_edges = default_problem.coupling_edges
+            default_key = default_problem.workload_key
+        else:
+            if not isinstance(raw_tasks, list) or len(raw_tasks) < 2:
+                raise QuantumDomainError(
+                    "Warehouse wave batching requires a tasks list with at least 2 items"
                 )
-            )
+            parsed_tasks: List[FulfillmentTaskNode] = []
+            for idx, item in enumerate(raw_tasks):
+                if not isinstance(item, dict):
+                    raise QuantumDomainError("Each task must be an object")
+                try:
+                    parsed_tasks.append(
+                        FulfillmentTaskNode(
+                            task_index=int(item.get("task_index", idx)),
+                            zone_id=int(item.get("zone_id", 0)),
+                            urgency_bias=float(item.get("urgency_bias", 0.0)),
+                        )
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise QuantumDomainError(f"Invalid task item at index {idx}: {exc}") from exc
+            tasks = tuple(parsed_tasks)
+            default_edges = None
+            default_key = f"warehouse-wave-{len(tasks)}q"
+
         raw_edges = parsed.get("coupling_edges")
-        coupling_edges: Optional[Tuple[Tuple[int, int], ...]] = None
-        if isinstance(raw_edges, list):
-            coupling_edges = tuple((int(e[0]), int(e[1])) for e in raw_edges)
+        coupling_edges: Optional[Tuple[Tuple[int, int], ...]] = default_edges
+        if raw_edges is not None:
+            if not isinstance(raw_edges, list):
+                raise QuantumDomainError("coupling_edges must be a list of pairs")
+            parsed_edges: List[Tuple[int, int]] = []
+            for edge in raw_edges:
+                if not isinstance(edge, (list, tuple)) or len(edge) != 2:
+                    raise QuantumDomainError("Each coupling edge must be a 2-element pair")
+                try:
+                    parsed_edges.append((int(edge[0]), int(edge[1])))
+                except (TypeError, ValueError) as exc:
+                    raise QuantumDomainError(f"Invalid coupling edge: {exc}") from exc
+            coupling_edges = tuple(parsed_edges)
+
+        try:
+            same_zone_affinity = float(
+                parsed.get("same_zone_affinity", default_problem.same_zone_affinity)
+            )
+            balance_penalty = float(
+                parsed.get("balance_penalty", default_problem.balance_penalty)
+            )
+            depth_p = int(parsed.get("depth_p", default_problem.depth_p))
+            workload_key = str(parsed.get("workload_key", default_key))
+            reuse_frozen_angles = bool(parsed.get("reuse_frozen_angles", True))
+            wait_for_qpu_result = bool(parsed.get("wait_for_qpu_result", True))
+        except (TypeError, ValueError) as exc:
+            raise QuantumDomainError(f"Invalid Warehouse QAOA parameter: {exc}") from exc
+
         return cls(
-            tasks=tuple(tasks),
-            same_zone_affinity=float(parsed.get("same_zone_affinity", 1.5)),
-            balance_penalty=float(parsed.get("balance_penalty", 0.35)),
-            depth_p=int(parsed.get("depth_p", 1)),
-            workload_key=str(
-                parsed.get("workload_key", f"warehouse-wave-{len(tasks)}q")
-            ),
+            tasks=tasks,
+            same_zone_affinity=same_zone_affinity,
+            balance_penalty=balance_penalty,
+            depth_p=depth_p,
+            workload_key=workload_key,
             coupling_edges=coupling_edges,
-            reuse_frozen_angles=bool(parsed.get("reuse_frozen_angles", True)),
-            wait_for_qpu_result=bool(parsed.get("wait_for_qpu_result", True)),
+            reuse_frozen_angles=reuse_frozen_angles,
+            wait_for_qpu_result=wait_for_qpu_result,
         )
 
     @classmethod

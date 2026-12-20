@@ -1,4 +1,5 @@
 from abc import ABC, abstractmethod
+from typing import List
 
 
 class ArtifactStorePort(ABC):
@@ -8,4 +9,8 @@ class ArtifactStorePort(ABC):
 
     @abstractmethod
     def get_text(self, key: str) -> str:
+        raise NotImplementedError
+
+    @abstractmethod
+    def list_keys(self, prefix: str) -> List[str]:
         raise NotImplementedError

@@ -49,6 +49,18 @@ class _LocalArtifactStore(ArtifactStorePort):
     def get_text(self, key: str) -> str:
         return (self._root / key).read_text(encoding="utf-8")
 
+    def list_keys(self, prefix: str) -> List[str]:
+        base = self._root
+        if not base.exists():
+            return []
+        keys: List[str] = []
+        for path in base.rglob("*"):
+            if path.is_file():
+                rel = path.relative_to(base).as_posix()
+                if rel.startswith(prefix):
+                    keys.append(rel)
+        return sorted(keys)
+
 
 class _MemoryJobs(JobRepositoryPort):
     def __init__(self) -> None:
@@ -123,6 +135,16 @@ class _MemoryBudget(BudgetLedgerRepositoryPort):
     ) -> BudgetLedgerWindow:
         window = self.get_or_create_active_window(now)
         self._window = window.release(reserved_millicredits)
+        return self._window
+
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        window = self.get_or_create_active_window(now)
+        self._window = window.refund(spent_millicredits)
         return self._window
 
 

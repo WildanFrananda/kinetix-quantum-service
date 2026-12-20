@@ -33,6 +33,8 @@ from domain.matching_dispatch import (
 )
 from domain.quantum_job import QuantumJob
 
+_TERMINAL_FAILURE_STATUSES = frozenset({"failed", "canceled", "cancelled"})
+
 
 class RunMatchingDispatchQaoaUseCase:
     def __init__(
@@ -66,27 +68,36 @@ class RunMatchingDispatchQaoaUseCase:
         )
         hamiltonian = problem.to_ising_hamiltonian()
 
-        try:
-            QuantumJob.validate_local_sim_qubits(
-                hamiltonian.num_qubits,
-                self._max_local_sim_qubits,
-            )
-        except QubitLimitExceededError as exc:
-            failed = job.transition(
-                next_status=JobStatus.FAILED,
-                updated_at=self._clock.now(),
-                outcome=JobOutcome.FAILED,
-                error_code="LOCAL_SIM_QUBIT_LIMIT_EXCEEDED",
-                error_message=str(exc),
-            )
-            self._job_repo.save(failed)
-            self._metrics.record_job_outcome(
-                failed.workload_type,
-                failed.execution_target,
-                failed.backend_class_id,
-                failed.outcome,
-            )
-            return failed
+        cached = (
+            self._frozen_angle_repo.get_latest(problem.workload_key, problem.depth_p)
+            if problem.reuse_frozen_angles
+            else None
+        )
+        requires_local_sim = (
+            job.execution_target is ExecutionTarget.LOCAL_SIM or cached is None
+        )
+        if requires_local_sim:
+            try:
+                QuantumJob.validate_local_sim_qubits(
+                    hamiltonian.num_qubits,
+                    self._max_local_sim_qubits,
+                )
+            except QubitLimitExceededError as exc:
+                failed = job.transition(
+                    next_status=JobStatus.FAILED,
+                    updated_at=self._clock.now(),
+                    outcome=JobOutcome.FAILED,
+                    error_code="LOCAL_SIM_QUBIT_LIMIT_EXCEEDED",
+                    error_message=str(exc),
+                )
+                self._job_repo.save(failed)
+                self._metrics.record_job_outcome(
+                    failed.workload_type,
+                    failed.execution_target,
+                    failed.backend_class_id,
+                    failed.outcome,
+                )
+                return failed
 
         reused_frozen = False
         gammas: Tuple[float, ...]
@@ -94,11 +105,6 @@ class RunMatchingDispatchQaoaUseCase:
         optimizer_evals = 0
         optimizer_seconds = 0.0
 
-        cached = (
-            self._frozen_angle_repo.get_latest(problem.workload_key, problem.depth_p)
-            if problem.reuse_frozen_angles
-            else None
-        )
         active_job = job
         if cached is not None:
             reused_frozen = True
@@ -182,7 +188,11 @@ class RunMatchingDispatchQaoaUseCase:
                         if metrics.best_feasible_qaoa is None
                         else metrics.best_feasible_qaoa.total_distance_km
                     ),
-                    "greedy_distance_km": metrics.greedy_fifo.total_distance_km,
+                    "greedy_distance_km": (
+                        None
+                        if metrics.greedy_fifo is None
+                        else metrics.greedy_fifo.total_distance_km
+                    ),
                     "hungarian_distance_km": metrics.hungarian_exact.total_distance_km,
                 }
             )
@@ -382,24 +392,65 @@ class RunMatchingDispatchQaoaUseCase:
             )
             return exceeded
 
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.ll",
-            bundle.qir_ll,
-            "text/plain",
-        )
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.qasm",
-            bundle.qasm,
-            "text/plain",
+        qaoa_context_json = json.dumps(
+            {
+                "gammas": list(gammas),
+                "betas": list(betas),
+                "reused_frozen_angles": reused_frozen,
+                "optimizer_evaluations": optimizer_evals,
+                "optimizer_duration_seconds": optimizer_seconds,
+                "gate_count": bundle.gate_count,
+            }
         )
 
-        quoted_job = job.transition(
-            next_status=JobStatus.QUOTED,
-            updated_at=self._clock.now(),
-            quoted_millicredits=quote.quoted_millicredits,
-            qs_sha256=bundle.qs_sha256,
-        )
-        self._job_repo.save(quoted_job)
+        try:
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.ll",
+                bundle.qir_ll,
+                "text/plain",
+            )
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.qasm",
+                bundle.qasm,
+                "text/plain",
+            )
+            quoted_job = job.transition(
+                next_status=JobStatus.QUOTED,
+                updated_at=self._clock.now(),
+                quoted_millicredits=quote.quoted_millicredits,
+                qs_sha256=bundle.qs_sha256,
+                metrics_json=qaoa_context_json,
+            )
+            self._job_repo.save(quoted_job)
+            committed = self._budget_repo.commit_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                actual_spent_millicredits=quote.quoted_millicredits,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(committed)
+        except Exception as exc:
+            released = self._budget_repo.release_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(released)
+            failed = job.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="PRE_SUBMISSION_ERROR",
+                error_message=str(exc),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
 
         try:
             receipt = self._qpu_client.submit_prepared(quote)
@@ -408,6 +459,7 @@ class RunMatchingDispatchQaoaUseCase:
                 next_status=JobStatus.SUBMIT_UNKNOWN,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.SUBMIT_UNKNOWN,
+                spent_millicredits=quote.quoted_millicredits,
                 error_code="SUBMIT_UNKNOWN",
                 error_message=str(exc),
             )
@@ -420,16 +472,17 @@ class RunMatchingDispatchQaoaUseCase:
             )
             return unknown
         except QpuUnavailableError as exc:
-            released = self._budget_repo.release_millicredits(
+            refunded = self._budget_repo.refund_millicredits(
                 window_id=window.window_id,
-                reserved_millicredits=job.max_millicredits_limit,
+                spent_millicredits=quote.quoted_millicredits,
                 now=self._clock.now(),
             )
-            self._metrics.record_budget_window(released)
+            self._metrics.record_budget_window(refunded)
             unavailable = quoted_job.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
+                spent_millicredits=0,
                 error_code="QPU_UNAVAILABLE",
                 error_message=str(exc),
             )
@@ -442,19 +495,12 @@ class RunMatchingDispatchQaoaUseCase:
             )
             return unavailable
 
-        committed = self._budget_repo.commit_millicredits(
-            window_id=window.window_id,
-            reserved_millicredits=job.max_millicredits_limit,
-            actual_spent_millicredits=quote.quoted_millicredits,
-            now=self._clock.now(),
-        )
-        self._metrics.record_budget_window(committed)
-
         submitted = quoted_job.transition(
             next_status=JobStatus.SUBMITTED,
             updated_at=self._clock.now(),
             spent_millicredits=quote.quoted_millicredits,
             openquantum_job_id=receipt.openquantum_job_id,
+            metrics_json=qaoa_context_json,
         )
         self._job_repo.save(submitted)
 
@@ -474,15 +520,42 @@ class RunMatchingDispatchQaoaUseCase:
             self._job_repo.save(deferred)
             return deferred
 
-        if lookup.counts is None:
+        if lookup.status.lower() in _TERMINAL_FAILURE_STATUSES:
+            failed = submitted.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="QPU_JOB_FAILED",
+                error_message=(
+                    f"Remote QPU Matching QAOA job ended with status {lookup.status}"
+                ),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
+
+        if lookup.counts is None or sum(lookup.counts.values()) <= 0:
             failed = submitted.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
                 error_code="QPU_RESULT_UNAVAILABLE",
-                error_message="Completed QPU Matching QAOA job returned no counts",
+                error_message=(
+                    "Completed QPU Matching QAOA job returned empty shot counts"
+                ),
             )
             self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
             return failed
 
         dispatch_metrics = self._evaluator.evaluate(

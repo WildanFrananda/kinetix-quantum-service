@@ -43,6 +43,18 @@ class _LocalArtifactStore(ArtifactStorePort):
     def get_text(self, key: str) -> str:
         return (self._root / key).read_text(encoding="utf-8")
 
+    def list_keys(self, prefix: str) -> List[str]:
+        base = self._root
+        if not base.exists():
+            return []
+        keys: List[str] = []
+        for path in base.rglob("*"):
+            if path.is_file():
+                rel = path.relative_to(base).as_posix()
+                if rel.startswith(prefix):
+                    keys.append(rel)
+        return sorted(keys)
+
 
 class _MemoryJobs(JobRepositoryPort):
     def __init__(self) -> None:
@@ -119,6 +131,16 @@ class _MemoryBudget(BudgetLedgerRepositoryPort):
         self._window = window.release(reserved_millicredits)
         return self._window
 
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        window = self.get_or_create_active_window(now)
+        self._window = window.refund(spent_millicredits)
+        return self._window
+
 
 class _NoopMetrics(MetricsSinkPort):
     def record_job_outcome(
@@ -191,23 +213,50 @@ def main() -> int:
     )
 
     if args.collect_job_id:
+        store = _LocalArtifactStore(Path("artifacts/g3_live"))
+        collect_backend = str(args.backend)
+        collect_iterations = int(args.iterations)
+        collect_problem = problem
+        collect_baseline = baseline
+        collect_entrypoint = entrypoint
+        meta_key = f"jobs/{args.collect_job_id}/submission_meta.json"
+        meta_path = Path("artifacts/g3_live") / meta_key
+        if meta_path.exists():
+            loaded_meta = json.loads(store.get_text(meta_key))
+            if isinstance(loaded_meta, dict):
+                raw_backend = loaded_meta.get("backend_class_id")
+                if isinstance(raw_backend, str) and raw_backend:
+                    collect_backend = raw_backend
+                raw_payload = loaded_meta.get("payload")
+                if isinstance(raw_payload, dict):
+                    collect_problem = PromoStackProblem.from_payload_json(
+                        json.dumps(raw_payload)
+                    )
+                    collect_baseline = evaluator.solve_classical_baseline(collect_problem)
+                raw_iters = loaded_meta.get("iterations")
+                if isinstance(raw_iters, int) and raw_iters >= 0:
+                    collect_iterations = raw_iters
+                collect_entrypoint = evaluator.build_qsharp_entrypoint(
+                    collect_problem,
+                    collect_iterations,
+                )
         found = qpu_client.wait_for_completion(args.collect_job_id, timeout_seconds=120)
-        if found.counts is None:
+        if found.counts is None or sum(found.counts.values()) <= 0:
             raise RuntimeError("Empty counts returned")
-        est = local_sim.estimate_resources(entrypoint)
+        est = local_sim.estimate_resources(collect_entrypoint)
         metrics = evaluator.evaluate(
-            problem=problem,
-            baseline=baseline,
-            iterations=args.iterations,
+            problem=collect_problem,
+            baseline=collect_baseline,
+            iterations=collect_iterations,
             counts=found.counts,
             resource_estimate=est,
         )
         summary: Dict[str, object] = {
             "openquantum_job_id": found.openquantum_job_id,
-            "backend_class_id": args.backend,
+            "backend_class_id": collect_backend,
+            "iterations": collect_iterations,
             "metrics": metrics.to_dict(),
         }
-        store = _LocalArtifactStore(Path("artifacts/g3_live"))
         store.put_text(
             f"jobs/{found.openquantum_job_id}/result.json",
             json.dumps(summary, indent=2),
@@ -247,10 +296,11 @@ def main() -> int:
         )
         return 0
 
+    artifact_store = _LocalArtifactStore(Path("artifacts/g3_live"))
     submit_uc = SubmitQuantumJobUseCase(
         job_repo=_MemoryJobs(),
         budget_repo=_MemoryBudget(allocated=18000, max_per_job=args.max_millicredits),
-        artifact_store=_LocalArtifactStore(Path("artifacts/g3_live")),
+        artifact_store=artifact_store,
         local_simulator=local_sim,
         qpu_client=qpu_client,
         clock=UtcClock(),
@@ -269,6 +319,22 @@ def main() -> int:
             requested_by="g3-live-gate",
         )
     )
+    if job.openquantum_job_id:
+        artifact_store.put_text(
+            f"jobs/{job.openquantum_job_id}/submission_meta.json",
+            json.dumps(
+                {
+                    "job_id": job.job_id,
+                    "openquantum_job_id": job.openquantum_job_id,
+                    "backend_class_id": args.backend,
+                    "shots": args.shots,
+                    "iterations": args.iterations,
+                    "payload": payload_dict,
+                },
+                indent=2,
+            ),
+            "application/json",
+        )
     print(
         json.dumps(
             {

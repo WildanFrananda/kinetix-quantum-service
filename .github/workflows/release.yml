@@ -64,6 +64,7 @@ jobs:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
         run: |
           docker buildx imagetools create \
+            --prefer-index=false \
             --tag "$IMAGE:$REF_NAME" \
             "$IMAGE@$IMAGE_DIGEST"
 

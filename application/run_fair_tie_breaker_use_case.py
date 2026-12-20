@@ -25,6 +25,8 @@ from domain.errors import (
 from domain.fair_tie_breaker import FairTieBreakerEvaluator
 from domain.quantum_job import QuantumJob
 
+_TERMINAL_FAILURE_STATUSES = frozenset({"failed", "canceled", "cancelled"})
+
 
 @dataclass(frozen=True)
 class FairTieBreakerOptions:
@@ -35,11 +37,16 @@ class FairTieBreakerOptions:
     def from_payload_json(cls, payload_json: str) -> "FairTieBreakerOptions":
         if not payload_json.strip():
             return cls(num_candidates=2)
-        parsed = json.loads(payload_json)
+        try:
+            parsed = json.loads(payload_json)
+        except json.JSONDecodeError as exc:
+            raise QuantumDomainError(
+                f"Invalid FairTieBreaker payload JSON: {exc}"
+            ) from exc
         if not isinstance(parsed, dict):
-            return cls(num_candidates=2)
+            raise QuantumDomainError("FairTieBreaker payload must be a JSON object")
         raw_candidates = parsed.get("num_candidates", 2)
-        if not isinstance(raw_candidates, int):
+        if isinstance(raw_candidates, bool) or not isinstance(raw_candidates, int):
             raise QuantumDomainError("num_candidates must be an integer")
         return cls(
             num_candidates=raw_candidates,
@@ -94,10 +101,28 @@ class RunFairTieBreakerUseCase:
                 WorkloadType.FAIR_TIE_BREAKER,
                 sim.duration_seconds,
             )
-            tie_metrics = self._evaluator.evaluate_shots(
-                num_candidates=options.num_candidates,
-                shot_bitstrings=sim.raw_bitstrings,
-            )
+            try:
+                tie_metrics = self._evaluator.evaluate_shots(
+                    num_candidates=options.num_candidates,
+                    shot_bitstrings=sim.raw_bitstrings,
+                )
+            except QuantumDomainError as exc:
+                failed = job.transition(
+                    next_status=JobStatus.FAILED,
+                    updated_at=self._clock.now(),
+                    outcome=JobOutcome.FAILED,
+                    qs_sha256=bundle.qs_sha256,
+                    error_code="REJECTION_EXHAUSTED",
+                    error_message=str(exc),
+                )
+                self._job_repo.save(failed)
+                self._metrics.record_job_outcome(
+                    failed.workload_type,
+                    failed.execution_target,
+                    failed.backend_class_id,
+                    failed.outcome,
+                )
+                return failed
             self._artifact_store.put_text(
                 f"{job.artifact_prefix}/circuit.ll",
                 bundle.qir_ll,
@@ -236,24 +261,53 @@ class RunFairTieBreakerUseCase:
             )
             return exceeded
 
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.ll",
-            qir_ll,
-            "text/plain",
-        )
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.qasm",
-            qasm,
-            "text/plain",
-        )
-
-        quoted_job = job.transition(
-            next_status=JobStatus.QUOTED,
-            updated_at=self._clock.now(),
-            quoted_millicredits=quote.quoted_millicredits,
-            qs_sha256=qs_sha256,
-        )
-        self._job_repo.save(quoted_job)
+        try:
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.ll",
+                qir_ll,
+                "text/plain",
+            )
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.qasm",
+                qasm,
+                "text/plain",
+            )
+            quoted_job = job.transition(
+                next_status=JobStatus.QUOTED,
+                updated_at=self._clock.now(),
+                quoted_millicredits=quote.quoted_millicredits,
+                qs_sha256=qs_sha256,
+            )
+            self._job_repo.save(quoted_job)
+            committed = self._budget_repo.commit_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                actual_spent_millicredits=quote.quoted_millicredits,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(committed)
+        except Exception as exc:
+            released = self._budget_repo.release_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(released)
+            failed = job.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="PRE_SUBMISSION_ERROR",
+                error_message=str(exc),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
 
         try:
             receipt = self._qpu_client.submit_prepared(quote)
@@ -262,6 +316,7 @@ class RunFairTieBreakerUseCase:
                 next_status=JobStatus.SUBMIT_UNKNOWN,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.SUBMIT_UNKNOWN,
+                spent_millicredits=quote.quoted_millicredits,
                 error_code="SUBMIT_UNKNOWN",
                 error_message=str(exc),
             )
@@ -274,16 +329,17 @@ class RunFairTieBreakerUseCase:
             )
             return unknown
         except QpuUnavailableError as exc:
-            released = self._budget_repo.release_millicredits(
+            refunded = self._budget_repo.refund_millicredits(
                 window_id=window.window_id,
-                reserved_millicredits=job.max_millicredits_limit,
+                spent_millicredits=quote.quoted_millicredits,
                 now=self._clock.now(),
             )
-            self._metrics.record_budget_window(released)
+            self._metrics.record_budget_window(refunded)
             unavailable = quoted_job.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
+                spent_millicredits=0,
                 error_code="QPU_UNAVAILABLE",
                 error_message=str(exc),
             )
@@ -296,14 +352,6 @@ class RunFairTieBreakerUseCase:
             )
             return unavailable
 
-        committed = self._budget_repo.commit_millicredits(
-            window_id=window.window_id,
-            reserved_millicredits=job.max_millicredits_limit,
-            actual_spent_millicredits=quote.quoted_millicredits,
-            now=self._clock.now(),
-        )
-        self._metrics.record_budget_window(committed)
-
         submitted = quoted_job.transition(
             next_status=JobStatus.SUBMITTED,
             updated_at=self._clock.now(),
@@ -315,23 +363,76 @@ class RunFairTieBreakerUseCase:
         if not wait_for_qpu_result:
             return submitted
 
-        lookup = self._qpu_client.wait_for_completion(receipt.openquantum_job_id)
-        if lookup.counts is None:
+        try:
+            lookup = self._qpu_client.wait_for_completion(receipt.openquantum_job_id)
+        except QpuUnavailableError as exc:
+            deferred = submitted.transition(
+                next_status=JobStatus.RUNNING_ON_QPU,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.UNSPECIFIED,
+                error_code="QPU_POLL_DEFERRED",
+                error_message=str(exc),
+            )
+            self._job_repo.save(deferred)
+            return deferred
+
+        if lookup.status.lower() in _TERMINAL_FAILURE_STATUSES:
+            failed = submitted.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="QPU_JOB_FAILED",
+                error_message=f"Remote QPU tie-breaker ended with status {lookup.status}",
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
+
+        if lookup.counts is None or sum(lookup.counts.values()) <= 0:
             failed = submitted.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
                 error_code="QPU_RESULT_UNAVAILABLE",
-                error_message="Completed QPU tie-breaker returned no counts",
+                error_message="Completed QPU tie-breaker returned empty shot counts",
             )
             self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
             return failed
 
-        tie_metrics = self._evaluator.evaluate_from_counts(
-            num_candidates=num_candidates,
-            counts=lookup.counts,
-            audit_seed_id=receipt.openquantum_job_id,
-        )
+        try:
+            tie_metrics = self._evaluator.evaluate_from_counts(
+                num_candidates=num_candidates,
+                counts=lookup.counts,
+                audit_seed_id=receipt.openquantum_job_id,
+            )
+        except QuantumDomainError as exc:
+            failed = submitted.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="REJECTION_EXHAUSTED",
+                error_message=str(exc),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
+
         if lookup.calibration_json is not None:
             self._artifact_store.put_text(
                 f"{job.artifact_prefix}/calibration.json",

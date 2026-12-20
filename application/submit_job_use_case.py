@@ -13,8 +13,14 @@ from application.ports.local_simulator import LocalSimulatorPort
 from application.ports.metrics_sink import MetricsSinkPort
 from application.ports.qaoa_optimizer import QaoaOptimizerPort
 from application.ports.qpu_client import QpuClientPort
-from application.run_calibration_probe_use_case import RunCalibrationProbeUseCase
-from application.run_fair_tie_breaker_use_case import RunFairTieBreakerUseCase
+from application.run_calibration_probe_use_case import (
+    CalibrationProbeOptions,
+    RunCalibrationProbeUseCase,
+)
+from application.run_fair_tie_breaker_use_case import (
+    FairTieBreakerOptions,
+    RunFairTieBreakerUseCase,
+)
 from application.run_grover_promo_search_use_case import RunGroverPromoSearchUseCase
 from application.run_matching_dispatch_qaoa_use_case import (
     RunMatchingDispatchQaoaUseCase,
@@ -33,7 +39,11 @@ from domain.errors import (
     QubitLimitExceededError,
     SubmitUnknownError,
 )
+from domain.fair_tie_breaker import FairTieBreakerEvaluator
+from domain.grover_promo_search import PromoStackProblem
+from domain.matching_dispatch import MatchingDispatchProblem
 from domain.quantum_job import QuantumJob
+from domain.warehouse_wave import WarehouseWaveProblem
 
 _WORKLOAD_ENTRYPOINTS: Dict[WorkloadType, str] = {
     WorkloadType.CALIBRATION_PROBE: "Kinetix.Quantum.Workloads.BellProbe()",
@@ -155,12 +165,23 @@ class SubmitQuantumJobUseCase:
         if command.shots <= 0:
             raise ValueError("shots must be positive")
 
+        payload_json = command.anonymized_payload_json or "{}"
+        validated_qubits = self._validate_payload_and_resolve_qubits(
+            workload_type=command.workload_type,
+            payload_json=payload_json,
+        )
+
         now = self._clock.now()
         job_id = str(uuid.uuid4())
         entrypoint = _WORKLOAD_ENTRYPOINTS[command.workload_type]
         bundle = self._local_simulator.compile_entrypoint(
             entrypoint=entrypoint,
             version=OpenQasmVersion.V2_0,
+        )
+        resolved_qubits = (
+            validated_qubits
+            if self._has_specialized_handler(command.workload_type)
+            else bundle.num_qubits
         )
 
         artifact_prefix = f"jobs/{job_id}"
@@ -177,7 +198,7 @@ class SubmitQuantumJobUseCase:
             execution_target=command.execution_target,
             backend_class_id=backend_id,
             shots=command.shots,
-            num_qubits=bundle.num_qubits,
+            num_qubits=resolved_qubits,
             status=JobStatus.PENDING,
             outcome=JobOutcome.UNSPECIFIED,
             max_millicredits_limit=command.max_millicredits_limit,
@@ -186,7 +207,7 @@ class SubmitQuantumJobUseCase:
             openquantum_job_id=None,
             qs_sha256=bundle.qs_sha256,
             artifact_prefix=artifact_prefix,
-            anonymized_payload_json=command.anonymized_payload_json or "{}",
+            anonymized_payload_json=payload_json,
             metrics_json="{}",
             error_code="",
             error_message="",
@@ -224,6 +245,42 @@ class SubmitQuantumJobUseCase:
             return self._execute_local(job, entrypoint, bundle.qir_ll, bundle.qasm)
 
         return self._execute_real_qpu(job, bundle.qir_ll, bundle.qasm)
+
+    def _has_specialized_handler(self, workload_type: WorkloadType) -> bool:
+        if workload_type is WorkloadType.CALIBRATION_PROBE:
+            return self._calibration_probe is not None
+        if workload_type in (
+            WorkloadType.FAIR_TIE_BREAKER,
+            WorkloadType.GROVER_PROMO_SEARCH,
+        ):
+            return True
+        if workload_type is WorkloadType.WAREHOUSE_WAVE_QAOA:
+            return self._warehouse_wave_qaoa is not None
+        if workload_type is WorkloadType.MATCHING_DISPATCH_QAOA:
+            return self._matching_dispatch_qaoa is not None
+        return False
+
+    def _validate_payload_and_resolve_qubits(
+        self,
+        workload_type: WorkloadType,
+        payload_json: str,
+    ) -> int:
+        if workload_type is WorkloadType.CALIBRATION_PROBE:
+            options = CalibrationProbeOptions.from_payload_json(payload_json)
+            return 4 if options.include_ghz4 else 2
+        if workload_type is WorkloadType.FAIR_TIE_BREAKER:
+            tie_options = FairTieBreakerOptions.from_payload_json(payload_json)
+            return FairTieBreakerEvaluator().required_bits(
+                tie_options.num_candidates,
+                max_qubits=self._max_local_sim_qubits,
+            )
+        if workload_type is WorkloadType.GROVER_PROMO_SEARCH:
+            return PromoStackProblem.from_payload_json(
+                payload_json
+            ).total_qubits_required
+        if workload_type is WorkloadType.WAREHOUSE_WAVE_QAOA:
+            return len(WarehouseWaveProblem.from_payload_json(payload_json).tasks)
+        return MatchingDispatchProblem.from_payload_json(payload_json).num_qubits
 
     def _execute_local(
         self,
@@ -391,23 +448,52 @@ class SubmitQuantumJobUseCase:
             )
             return exceeded
 
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.ll",
-            qir_ll,
-            "text/plain",
-        )
-        self._artifact_store.put_text(
-            f"{job.artifact_prefix}/circuit.qasm",
-            qasm,
-            "text/plain",
-        )
-
-        quoted_job = job.transition(
-            next_status=JobStatus.QUOTED,
-            updated_at=self._clock.now(),
-            quoted_millicredits=quote.quoted_millicredits,
-        )
-        self._job_repo.save(quoted_job)
+        try:
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.ll",
+                qir_ll,
+                "text/plain",
+            )
+            self._artifact_store.put_text(
+                f"{job.artifact_prefix}/circuit.qasm",
+                qasm,
+                "text/plain",
+            )
+            quoted_job = job.transition(
+                next_status=JobStatus.QUOTED,
+                updated_at=self._clock.now(),
+                quoted_millicredits=quote.quoted_millicredits,
+            )
+            self._job_repo.save(quoted_job)
+            committed_window = self._budget_repo.commit_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                actual_spent_millicredits=quote.quoted_millicredits,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(committed_window)
+        except Exception as exc:
+            released = self._budget_repo.release_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(released)
+            failed = job.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="PRE_SUBMISSION_ERROR",
+                error_message=str(exc),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
 
         try:
             receipt = self._qpu_client.submit_prepared(quote)
@@ -416,6 +502,7 @@ class SubmitQuantumJobUseCase:
                 next_status=JobStatus.SUBMIT_UNKNOWN,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.SUBMIT_UNKNOWN,
+                spent_millicredits=quote.quoted_millicredits,
                 error_code="SUBMIT_UNKNOWN",
                 error_message=str(exc),
             )
@@ -428,16 +515,17 @@ class SubmitQuantumJobUseCase:
             )
             return unknown
         except QpuUnavailableError as exc:
-            released = self._budget_repo.release_millicredits(
+            refunded = self._budget_repo.refund_millicredits(
                 window_id=window.window_id,
-                reserved_millicredits=job.max_millicredits_limit,
+                spent_millicredits=quote.quoted_millicredits,
                 now=self._clock.now(),
             )
-            self._metrics.record_budget_window(released)
+            self._metrics.record_budget_window(refunded)
             unavailable = quoted_job.transition(
                 next_status=JobStatus.FAILED,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.QPU_UNAVAILABLE,
+                spent_millicredits=0,
                 error_code="QPU_UNAVAILABLE",
                 error_message=str(exc),
             )
@@ -449,14 +537,6 @@ class SubmitQuantumJobUseCase:
                 unavailable.outcome,
             )
             return unavailable
-
-        committed_window = self._budget_repo.commit_millicredits(
-            window_id=window.window_id,
-            reserved_millicredits=job.max_millicredits_limit,
-            actual_spent_millicredits=quote.quoted_millicredits,
-            now=self._clock.now(),
-        )
-        self._metrics.record_budget_window(committed_window)
 
         submitted = quoted_job.transition(
             next_status=JobStatus.SUBMITTED,

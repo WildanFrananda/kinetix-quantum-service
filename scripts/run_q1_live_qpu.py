@@ -44,6 +44,18 @@ class _LocalDirectoryArtifactStore(ArtifactStorePort):
     def get_text(self, key: str) -> str:
         return (self._root / key).read_text(encoding="utf-8")
 
+    def list_keys(self, prefix: str) -> List[str]:
+        base = self._root
+        if not base.exists():
+            return []
+        keys: List[str] = []
+        for path in base.rglob("*"):
+            if path.is_file():
+                rel = path.relative_to(base).as_posix()
+                if rel.startswith(prefix):
+                    keys.append(rel)
+        return sorted(keys)
+
 
 class _InMemoryJobStore(JobRepositoryPort):
     def __init__(self) -> None:
@@ -120,6 +132,16 @@ class _InMemoryBudgetStore(BudgetLedgerRepositoryPort):
         self._window = window.release(reserved_millicredits)
         return self._window
 
+    def refund_millicredits(
+        self,
+        window_id: str,
+        spent_millicredits: int,
+        now: datetime,
+    ) -> BudgetLedgerWindow:
+        window = self.get_or_create_active_window(now)
+        self._window = window.refund(spent_millicredits)
+        return self._window
+
 
 class _InMemoryHealthStore(BackendHealthRepositoryPort):
     def __init__(self) -> None:
@@ -188,18 +210,36 @@ def main() -> int:
     )
 
     if args.collect_prefix:
-        labels = (
-            "bell",
-            "ghz4",
-            "chsh_ab",
-            "chsh_ab_prime",
-            "chsh_a_prime_b",
-            "chsh_a_prime_b_prime",
-        )
         store = _LocalDirectoryArtifactStore(Path("artifacts/g2_live"))
+        collect_shots = int(args.shots)
+        collect_backend = str(args.backend)
+        include_ghz4 = True
+        meta_key = f"jobs/{args.collect_prefix}/submission_meta.json"
+        meta_path = Path("artifacts/g2_live") / meta_key
+        if meta_path.exists():
+            loaded_meta = json.loads(store.get_text(meta_key))
+            if isinstance(loaded_meta, dict):
+                raw_shots = loaded_meta.get("shots")
+                if isinstance(raw_shots, int) and raw_shots > 0:
+                    collect_shots = raw_shots
+                raw_backend = loaded_meta.get("backend_class_id")
+                if isinstance(raw_backend, str) and raw_backend:
+                    collect_backend = raw_backend
+                include_ghz4 = bool(loaded_meta.get("include_ghz4", True))
+        labels_list: List[str] = ["bell"]
+        if include_ghz4:
+            labels_list.append("ghz4")
+        labels_list.extend(
+            [
+                "chsh_ab",
+                "chsh_ab_prime",
+                "chsh_a_prime_b",
+                "chsh_a_prime_b_prime",
+            ]
+        )
         counts_by_label: Dict[str, Dict[str, int]] = {}
         oq_ids: Dict[str, str] = {}
-        for label in labels:
+        for label in labels_list:
             job_name = f"kinetix-{args.collect_prefix}-{label}"
             found = qpu_client.find_submitted_job_by_name(job_name)
             if found is None:
@@ -210,7 +250,7 @@ def main() -> int:
                     found.openquantum_job_id,
                     timeout_seconds=args.wait_timeout,
                 )
-            if found.counts is None:
+            if found.counts is None or sum(found.counts.values()) <= 0:
                 raise RuntimeError(f"Empty counts for job {found.openquantum_job_id}")
             counts_by_label[label] = found.counts
             if found.calibration_json is not None:
@@ -228,12 +268,13 @@ def main() -> int:
                 a_prime_b=counts_by_label["chsh_a_prime_b"],
                 a_prime_b_prime=counts_by_label["chsh_a_prime_b_prime"],
             ),
-            shots_per_circuit=args.shots,
-            ghz4_counts=counts_by_label["ghz4"],
+            shots_per_circuit=collect_shots,
+            ghz4_counts=counts_by_label["ghz4"] if include_ghz4 else None,
         )
         summary: Dict[str, object] = {
             "job_id": args.collect_prefix,
-            "backend_class_id": args.backend,
+            "backend_class_id": collect_backend,
+            "shots": collect_shots,
             "openquantum_job_ids": oq_ids,
             "metrics": probe_metrics.to_dict(),
             "counts": counts_by_label,
@@ -286,10 +327,11 @@ def main() -> int:
         allocated=24000,
         max_per_job=args.max_millicredits,
     )
+    artifact_store = _LocalDirectoryArtifactStore(Path("artifacts/g2_live"))
     submit_uc = SubmitQuantumJobUseCase(
         job_repo=_InMemoryJobStore(),
         budget_repo=budget_repo,
-        artifact_store=_LocalDirectoryArtifactStore(Path("artifacts/g2_live")),
+        artifact_store=artifact_store,
         local_simulator=local_sim,
         qpu_client=qpu_client,
         clock=UtcClock(),
@@ -309,6 +351,19 @@ def main() -> int:
             anonymized_payload_json='{"include_ghz4": true, "wait_for_qpu_result": true}',
             requested_by="g2-live-gate",
         )
+    )
+    artifact_store.put_text(
+        f"jobs/{job.job_id}/submission_meta.json",
+        json.dumps(
+            {
+                "job_id": job.job_id,
+                "backend_class_id": args.backend,
+                "shots": args.shots,
+                "include_ghz4": True,
+            },
+            indent=2,
+        ),
+        "application/json",
     )
     print(
         json.dumps(

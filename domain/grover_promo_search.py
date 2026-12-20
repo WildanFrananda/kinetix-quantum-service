@@ -22,9 +22,13 @@ class PromoStackProblem:
         for idx in self.required_indices:
             if idx < 0 or idx >= self.num_promos:
                 raise QuantumDomainError(f"required index out of range: {idx}")
+        if len(set(self.required_indices)) != len(self.required_indices):
+            raise QuantumDomainError("required_indices must not contain duplicates")
         for idx in self.forbidden_indices:
             if idx < 0 or idx >= self.num_promos:
                 raise QuantumDomainError(f"forbidden index out of range: {idx}")
+        if len(set(self.forbidden_indices)) != len(self.forbidden_indices):
+            raise QuantumDomainError("forbidden_indices must not contain duplicates")
         overlap = set(self.required_indices) & set(self.forbidden_indices)
         if overlap:
             raise QuantumDomainError(
@@ -39,8 +43,8 @@ class PromoStackProblem:
                 raise QuantumDomainError(
                     f"exclusion pair indices must differ: ({first}, {second})"
                 )
-        if self.iterations is not None and self.iterations <= 0:
-            raise QuantumDomainError("iterations must be positive when specified")
+        if self.iterations is not None and self.iterations < 0:
+            raise QuantumDomainError("iterations must be non-negative when specified")
 
     @property
     def total_qubits_required(self) -> int:
@@ -55,20 +59,38 @@ class PromoStackProblem:
                 forbidden_indices=(1,),
                 exclusions=(),
             )
-        parsed = json.loads(payload_json)
+        try:
+            parsed = json.loads(payload_json)
+        except json.JSONDecodeError as exc:
+            raise QuantumDomainError(f"Invalid Grover payload JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise QuantumDomainError("Grover payload must be a JSON object")
-        num_promos = int(parsed.get("num_promos", 3))
-        required = tuple(int(x) for x in parsed.get("required_indices", []))
-        forbidden = tuple(int(x) for x in parsed.get("forbidden_indices", []))
-        raw_exclusions = parsed.get("exclusions", [])
-        exclusions: List[Tuple[int, int]] = []
-        for pair in raw_exclusions:
-            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
-                raise QuantumDomainError("Each exclusion must be a 2-element pair")
-            exclusions.append((int(pair[0]), int(pair[1])))
-        raw_iters = parsed.get("iterations")
-        iterations = None if raw_iters is None else int(raw_iters)
+        try:
+            num_promos = int(parsed.get("num_promos", 3))
+            raw_required = parsed.get("required_indices", [])
+            raw_forbidden = parsed.get("forbidden_indices", [])
+            raw_exclusions = parsed.get("exclusions", [])
+            if (
+                not isinstance(raw_required, list)
+                or not isinstance(raw_forbidden, list)
+                or not isinstance(raw_exclusions, list)
+            ):
+                raise QuantumDomainError(
+                    "required_indices, forbidden_indices, and exclusions must be lists"
+                )
+            required = tuple(int(x) for x in raw_required)
+            forbidden = tuple(int(x) for x in raw_forbidden)
+            exclusions: List[Tuple[int, int]] = []
+            for pair in raw_exclusions:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    raise QuantumDomainError("Each exclusion must be a 2-element pair")
+                exclusions.append((int(pair[0]), int(pair[1])))
+            raw_iters = parsed.get("iterations")
+            iterations = None if raw_iters is None else int(raw_iters)
+        except QuantumDomainError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise QuantumDomainError(f"Invalid Grover payload field: {exc}") from exc
         return cls(
             num_promos=num_promos,
             required_indices=required,
@@ -184,10 +206,22 @@ class GroverPromoEvaluator:
         if solution_count == 0 or solution_count == space:
             optimal_iters = 0
         else:
-            optimal_iters = max(
-                1,
-                int(math.floor((math.pi / 4.0) * math.sqrt(space / solution_count))),
+            theta = math.asin(math.sqrt(uniform_prob))
+            continuous_k = (math.pi / (4.0 * theta)) - 0.5
+            candidates = sorted(
+                {
+                    0,
+                    max(0, int(math.floor(continuous_k))),
+                    max(0, int(math.ceil(continuous_k))),
+                }
             )
+            optimal_iters = 0
+            best_prob = uniform_prob
+            for candidate in candidates:
+                prob = math.sin((2 * candidate + 1) * theta) ** 2
+                if prob > best_prob + 1e-12:
+                    best_prob = prob
+                    optimal_iters = candidate
 
         return ClassicalPromoBaseline(
             valid_bitstrings=tuple(valid),

@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
 
 from application.ports.artifact_store import ArtifactStorePort
 from application.ports.backend_health_repository import BackendHealthRepositoryPort
@@ -26,6 +26,7 @@ from domain.enums import (
 from domain.errors import (
     BudgetLimitExceededError,
     QpuUnavailableError,
+    QuantumDomainError,
     SubmitUnknownError,
 )
 from domain.quantum_job import QuantumJob
@@ -38,6 +39,7 @@ _CHSH_ENTRYPOINTS: Tuple[Tuple[str, str], ...] = (
     ("chsh_a_prime_b", "Kinetix.Quantum.Workloads.ChshAPrimeB()"),
     ("chsh_a_prime_b_prime", "Kinetix.Quantum.Workloads.ChshAPrimeBPrime()"),
 )
+_TERMINAL_FAILURE_STATUSES = frozenset({"failed", "canceled", "cancelled"})
 
 
 @dataclass(frozen=True)
@@ -49,9 +51,14 @@ class CalibrationProbeOptions:
     def from_payload_json(cls, payload_json: str) -> "CalibrationProbeOptions":
         if not payload_json.strip():
             return cls()
-        parsed = json.loads(payload_json)
+        try:
+            parsed = json.loads(payload_json)
+        except json.JSONDecodeError as exc:
+            raise QuantumDomainError(
+                f"Invalid CalibrationProbe payload JSON: {exc}"
+            ) from exc
         if not isinstance(parsed, dict):
-            return cls()
+            raise QuantumDomainError("CalibrationProbe payload must be a JSON object")
         return cls(
             include_ghz4=bool(parsed.get("include_ghz4", True)),
             wait_for_qpu_result=bool(parsed.get("wait_for_qpu_result", True)),
@@ -244,7 +251,12 @@ class RunCalibrationProbeUseCase:
                     shots=job.shots,
                 )
         except QpuUnavailableError as exc:
-            return self._fail_qpu_unavailable(job, window.window_id, str(exc))
+            return self._fail_qpu_unavailable(
+                job,
+                window.window_id,
+                str(exc),
+                refund_spent=0,
+            )
 
         total_quoted = sum(item.quoted_millicredits for item in quotes.values())
         if total_quoted > job.max_millicredits_limit:
@@ -274,24 +286,58 @@ class RunCalibrationProbeUseCase:
             )
             return exceeded
 
-        for label, bundle in compiled.items():
-            self._artifact_store.put_text(
-                f"{job.artifact_prefix}/{label}.ll",
-                bundle.qir_ll,
-                "text/plain",
-            )
-            self._artifact_store.put_text(
-                f"{job.artifact_prefix}/{label}.qasm",
-                bundle.qasm,
-                "text/plain",
-            )
+        expected_labels = [label for label, _ in circuit_specs]
+        circuit_quotes = {
+            label: quotes[label].quoted_millicredits for label in expected_labels
+        }
 
-        quoted_job = job.transition(
-            next_status=JobStatus.QUOTED,
-            updated_at=self._clock.now(),
-            quoted_millicredits=total_quoted,
-        )
-        self._job_repo.save(quoted_job)
+        try:
+            for label, bundle in compiled.items():
+                self._artifact_store.put_text(
+                    f"{job.artifact_prefix}/{label}.ll",
+                    bundle.qir_ll,
+                    "text/plain",
+                )
+                self._artifact_store.put_text(
+                    f"{job.artifact_prefix}/{label}.qasm",
+                    bundle.qasm,
+                    "text/plain",
+                )
+            quoted_job = job.transition(
+                next_status=JobStatus.QUOTED,
+                updated_at=self._clock.now(),
+                quoted_millicredits=total_quoted,
+            )
+            self._job_repo.save(quoted_job)
+            committed = self._budget_repo.commit_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                actual_spent_millicredits=total_quoted,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(committed)
+        except Exception as exc:
+            released = self._budget_repo.release_millicredits(
+                window_id=window.window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                now=self._clock.now(),
+            )
+            self._metrics.record_budget_window(released)
+            failed = job.transition(
+                next_status=JobStatus.FAILED,
+                updated_at=self._clock.now(),
+                outcome=JobOutcome.FAILED,
+                error_code="PRE_SUBMISSION_ERROR",
+                error_message=str(exc),
+            )
+            self._job_repo.save(failed)
+            self._metrics.record_job_outcome(
+                failed.workload_type,
+                failed.execution_target,
+                failed.backend_class_id,
+                failed.outcome,
+            )
+            return failed
 
         submitted_ids: Dict[str, str] = {}
         try:
@@ -303,7 +349,16 @@ class RunCalibrationProbeUseCase:
                 next_status=JobStatus.SUBMIT_UNKNOWN,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.SUBMIT_UNKNOWN,
+                spent_millicredits=total_quoted,
                 openquantum_job_id=submitted_ids.get("bell"),
+                metrics_json=json.dumps(
+                    {
+                        "openquantum_job_ids": submitted_ids,
+                        "expected_circuit_labels": expected_labels,
+                        "circuit_quotes": circuit_quotes,
+                        "include_ghz4": include_ghz4,
+                    }
+                ),
                 error_code="SUBMIT_UNKNOWN",
                 error_message=str(exc),
             )
@@ -321,12 +376,22 @@ class RunCalibrationProbeUseCase:
                     quoted_job,
                     window.window_id,
                     str(exc),
+                    refund_spent=total_quoted,
                 )
             unknown = quoted_job.transition(
                 next_status=JobStatus.SUBMIT_UNKNOWN,
                 updated_at=self._clock.now(),
                 outcome=JobOutcome.SUBMIT_UNKNOWN,
+                spent_millicredits=total_quoted,
                 openquantum_job_id=submitted_ids.get("bell"),
+                metrics_json=json.dumps(
+                    {
+                        "openquantum_job_ids": submitted_ids,
+                        "expected_circuit_labels": expected_labels,
+                        "circuit_quotes": circuit_quotes,
+                        "include_ghz4": include_ghz4,
+                    }
+                ),
                 error_code="PARTIAL_SUBMIT_UNKNOWN",
                 error_message=str(exc),
             )
@@ -339,20 +404,19 @@ class RunCalibrationProbeUseCase:
             )
             return unknown
 
-        committed = self._budget_repo.commit_millicredits(
-            window_id=window.window_id,
-            reserved_millicredits=job.max_millicredits_limit,
-            actual_spent_millicredits=total_quoted,
-            now=self._clock.now(),
-        )
-        self._metrics.record_budget_window(committed)
-
         submitted = quoted_job.transition(
             next_status=JobStatus.SUBMITTED,
             updated_at=self._clock.now(),
             spent_millicredits=total_quoted,
             openquantum_job_id=submitted_ids["bell"],
-            metrics_json=json.dumps({"openquantum_job_ids": submitted_ids}),
+            metrics_json=json.dumps(
+                {
+                    "openquantum_job_ids": submitted_ids,
+                    "expected_circuit_labels": expected_labels,
+                    "circuit_quotes": circuit_quotes,
+                    "include_ghz4": include_ghz4,
+                }
+            ),
         )
         self._job_repo.save(submitted)
 
@@ -363,10 +427,43 @@ class RunCalibrationProbeUseCase:
         try:
             for label, oq_job_id in submitted_ids.items():
                 lookup = self._qpu_client.wait_for_completion(oq_job_id)
-                if lookup.counts is None:
-                    raise QpuUnavailableError(
-                        f"Completed QPU job {oq_job_id} returned empty shot counts"
+                if lookup.status.lower() in _TERMINAL_FAILURE_STATUSES:
+                    failed = submitted.transition(
+                        next_status=JobStatus.FAILED,
+                        updated_at=self._clock.now(),
+                        outcome=JobOutcome.FAILED,
+                        error_code="QPU_JOB_FAILED",
+                        error_message=(
+                            f"Remote QPU probe circuit {label} ({oq_job_id}) "
+                            f"ended with status {lookup.status}"
+                        ),
                     )
+                    self._job_repo.save(failed)
+                    self._metrics.record_job_outcome(
+                        failed.workload_type,
+                        failed.execution_target,
+                        failed.backend_class_id,
+                        failed.outcome,
+                    )
+                    return failed
+                if lookup.counts is None or sum(lookup.counts.values()) <= 0:
+                    failed = submitted.transition(
+                        next_status=JobStatus.FAILED,
+                        updated_at=self._clock.now(),
+                        outcome=JobOutcome.QPU_UNAVAILABLE,
+                        error_code="QPU_RESULT_UNAVAILABLE",
+                        error_message=(
+                            f"Completed QPU job {oq_job_id} returned empty shot counts"
+                        ),
+                    )
+                    self._job_repo.save(failed)
+                    self._metrics.record_job_outcome(
+                        failed.workload_type,
+                        failed.execution_target,
+                        failed.backend_class_id,
+                        failed.outcome,
+                    )
+                    return failed
                 counts_by_label[label] = lookup.counts
                 if lookup.calibration_json is not None:
                     self._artifact_store.put_text(
@@ -442,18 +539,27 @@ class RunCalibrationProbeUseCase:
         job: QuantumJob,
         window_id: str,
         message: str,
+        refund_spent: int,
     ) -> QuantumJob:
-        released = self._budget_repo.release_millicredits(
-            window_id=window_id,
-            reserved_millicredits=job.max_millicredits_limit,
-            now=self._clock.now(),
-        )
-        self._metrics.record_budget_window(released)
+        if refund_spent > 0:
+            updated_window = self._budget_repo.refund_millicredits(
+                window_id=window_id,
+                spent_millicredits=refund_spent,
+                now=self._clock.now(),
+            )
+        else:
+            updated_window = self._budget_repo.release_millicredits(
+                window_id=window_id,
+                reserved_millicredits=job.max_millicredits_limit,
+                now=self._clock.now(),
+            )
+        self._metrics.record_budget_window(updated_window)
         now = self._clock.now()
         unavailable = job.transition(
             next_status=JobStatus.FAILED,
             updated_at=now,
             outcome=JobOutcome.QPU_UNAVAILABLE,
+            spent_millicredits=0,
             error_code="QPU_UNAVAILABLE",
             error_message=message,
         )

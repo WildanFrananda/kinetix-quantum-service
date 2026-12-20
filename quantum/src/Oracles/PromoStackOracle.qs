@@ -21,13 +21,13 @@ namespace Kinetix.Quantum.Oracles {
         use clauseAncillas = Qubit[numExclusions];
         let conditionQubits = CollectConditionQubits(spec, register, clauseAncillas);
         within {
-            for idx in spec.ForbiddenIndices {
-                X(register[idx]);
-            }
             for e in 0..numExclusions - 1 {
                 let pair = spec.Exclusions[e];
                 X(clauseAncillas[e]);
                 CCNOT(register[pair.First], register[pair.Second], clauseAncillas[e]);
+            }
+            for idx in spec.ForbiddenIndices {
+                X(register[idx]);
             }
         } apply {
             if Length(conditionQubits) > 0 {

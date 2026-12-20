@@ -71,3 +71,13 @@ class BudgetLedgerWindow:
             self,
             millicredits_reserved=self.millicredits_reserved - reserved_millicredits,
         )
+
+    def refund(self, spent_millicredits: int) -> "BudgetLedgerWindow":
+        if spent_millicredits < 0:
+            raise BudgetLimitExceededError("Refund amount cannot be negative")
+        if spent_millicredits > self.millicredits_spent:
+            raise BudgetLimitExceededError("Cannot refund more than currently spent")
+        return replace(
+            self,
+            millicredits_spent=self.millicredits_spent - spent_millicredits,
+        )

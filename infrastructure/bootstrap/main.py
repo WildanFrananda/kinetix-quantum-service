@@ -109,6 +109,8 @@ def run_service() -> int:
         qpu_client=qpu_client,
         clock=clock,
         metrics=metrics,
+        health_repo=health_repo,
+        frozen_angle_repo=frozen_angle_repo,
     )
     get_artifact = GetQuantumArtifactUseCase(job_repo, artifact_store)
     preview_quote = PreviewQuantumQuoteUseCase(
@@ -116,6 +118,7 @@ def run_service() -> int:
         local_simulator=local_sim,
         qpu_client=qpu_client,
         clock=clock,
+        max_local_sim_qubits=config.max_local_sim_qubits,
     )
 
     servicer = QuantumGrpcServicer(

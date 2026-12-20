@@ -170,46 +170,98 @@ class MatchingDispatchProblem:
     def from_payload_json(cls, payload_json: str) -> "MatchingDispatchProblem":
         if not payload_json.strip():
             return cls.default_3x3_problem()
-        parsed = json.loads(payload_json)
+        try:
+            parsed = json.loads(payload_json)
+        except json.JSONDecodeError as exc:
+            raise QuantumDomainError(f"Invalid Matching QAOA payload JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise QuantumDomainError("Matching QAOA payload must be a JSON object")
+
+        default_problem = cls.default_3x3_problem()
         raw_orders = parsed.get("orders")
         raw_couriers = parsed.get("couriers")
-        if not isinstance(raw_orders, list) or not isinstance(raw_couriers, list):
-            return cls.default_3x3_problem()
-        orders = tuple(
-            AnonymizedOrderNode(
-                order_index=int(item.get("order_index", idx)),
-                weight_kg=float(item.get("weight_kg", 1.0)),
-                pickup_lat=float(item["pickup_lat"]),
-                pickup_lon=float(item["pickup_lon"]),
+        orders: Tuple[AnonymizedOrderNode, ...]
+        couriers: Tuple[AnonymizedCourierNode, ...]
+        default_key: str
+
+        if raw_orders is None and raw_couriers is None:
+            orders = default_problem.orders
+            couriers = default_problem.couriers
+            default_key = default_problem.workload_key
+        else:
+            if not isinstance(raw_orders, list) or not isinstance(raw_couriers, list):
+                raise QuantumDomainError(
+                    "Both orders and couriers must be provided as lists"
+                )
+            parsed_orders: List[AnonymizedOrderNode] = []
+            for idx, item in enumerate(raw_orders):
+                if not isinstance(item, dict):
+                    raise QuantumDomainError(f"Order at index {idx} must be an object")
+                if "pickup_lat" not in item or "pickup_lon" not in item:
+                    raise QuantumDomainError(
+                        f"Order at index {idx} requires pickup_lat and pickup_lon"
+                    )
+                try:
+                    parsed_orders.append(
+                        AnonymizedOrderNode(
+                            order_index=int(item.get("order_index", idx)),
+                            weight_kg=float(item.get("weight_kg", 1.0)),
+                            pickup_lat=float(item["pickup_lat"]),
+                            pickup_lon=float(item["pickup_lon"]),
+                        )
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise QuantumDomainError(f"Invalid order at index {idx}: {exc}") from exc
+            parsed_couriers: List[AnonymizedCourierNode] = []
+            for idx, item in enumerate(raw_couriers):
+                if not isinstance(item, dict):
+                    raise QuantumDomainError(f"Courier at index {idx} must be an object")
+                if "current_lat" not in item or "current_lon" not in item:
+                    raise QuantumDomainError(
+                        f"Courier at index {idx} requires current_lat and current_lon"
+                    )
+                try:
+                    parsed_couriers.append(
+                        AnonymizedCourierNode(
+                            courier_index=int(item.get("courier_index", idx)),
+                            capacity_kg=float(item.get("capacity_kg", 20.0)),
+                            current_lat=float(item["current_lat"]),
+                            current_lon=float(item["current_lon"]),
+                        )
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise QuantumDomainError(
+                        f"Invalid courier at index {idx}: {exc}"
+                    ) from exc
+            orders = tuple(parsed_orders)
+            couriers = tuple(parsed_couriers)
+            default_key = f"matching-dispatch-{len(orders)}x{len(couriers)}"
+
+        try:
+            lambda_order = float(parsed.get("lambda_order", default_problem.lambda_order))
+            lambda_courier = float(
+                parsed.get("lambda_courier", default_problem.lambda_courier)
             )
-            for idx, item in enumerate(raw_orders)
-        )
-        couriers = tuple(
-            AnonymizedCourierNode(
-                courier_index=int(item.get("courier_index", idx)),
-                capacity_kg=float(item.get("capacity_kg", 20.0)),
-                current_lat=float(item["current_lat"]),
-                current_lon=float(item["current_lon"]),
+            lambda_capacity = float(
+                parsed.get("lambda_capacity", default_problem.lambda_capacity)
             )
-            for idx, item in enumerate(raw_couriers)
-        )
+            depth_p = int(parsed.get("depth_p", default_problem.depth_p))
+            workload_key = str(parsed.get("workload_key", default_key))
+            reuse_frozen_angles = bool(parsed.get("reuse_frozen_angles", True))
+            wait_for_qpu_result = bool(parsed.get("wait_for_qpu_result", True))
+        except (TypeError, ValueError) as exc:
+            raise QuantumDomainError(f"Invalid Matching QAOA parameter: {exc}") from exc
+
         return cls(
             orders=orders,
             couriers=couriers,
-            lambda_order=float(parsed.get("lambda_order", 2.0)),
-            lambda_courier=float(parsed.get("lambda_courier", 2.0)),
-            lambda_capacity=float(parsed.get("lambda_capacity", 3.0)),
-            depth_p=int(parsed.get("depth_p", 1)),
-            workload_key=str(
-                parsed.get(
-                    "workload_key",
-                    f"matching-dispatch-{len(orders)}x{len(couriers)}",
-                )
-            ),
-            reuse_frozen_angles=bool(parsed.get("reuse_frozen_angles", True)),
-            wait_for_qpu_result=bool(parsed.get("wait_for_qpu_result", True)),
+            lambda_order=lambda_order,
+            lambda_courier=lambda_courier,
+            lambda_capacity=lambda_capacity,
+            depth_p=depth_p,
+            workload_key=workload_key,
+            reuse_frozen_angles=reuse_frozen_angles,
+            wait_for_qpu_result=wait_for_qpu_result,
         )
 
     @classmethod
@@ -279,7 +331,7 @@ class MatchingDispatchMetrics:
     num_qubits: int
     depth_p: int
     shots: int
-    greedy_fifo: DispatchAssignmentSolution
+    greedy_fifo: Optional[DispatchAssignmentSolution]
     hungarian_exact: DispatchAssignmentSolution
     feasible_shots: int
     feasible_solution_rate: float
@@ -298,7 +350,9 @@ class MatchingDispatchMetrics:
             "num_qubits": self.num_qubits,
             "depth_p": self.depth_p,
             "shots": self.shots,
-            "greedy_fifo": self.greedy_fifo.to_dict(),
+            "greedy_fifo": (
+                None if self.greedy_fifo is None else self.greedy_fifo.to_dict()
+            ),
             "hungarian_exact": self.hungarian_exact.to_dict(),
             "feasible_shots": self.feasible_shots,
             "feasible_solution_rate": self.feasible_solution_rate,
@@ -325,7 +379,8 @@ class MatchingDispatchEvaluator:
         m = len(problem.orders)
         k = len(problem.couriers)
         used_couriers: set[int] = set()
-        assignments: List[Tuple[int, int]] = []
+        pos_assignments: List[Tuple[int, int]] = []
+        labeled_assignments: List[Tuple[int, int]] = []
         total_km = 0.0
 
         for i in range(m):
@@ -341,16 +396,19 @@ class MatchingDispatchEvaluator:
                     best_j = j
             if best_j is None:
                 raise QuantumDomainError(
-                    f"Greedy FIFO found no feasible courier for order {i}"
+                    f"Greedy FIFO found no feasible courier for order {problem.orders[i].order_index}"
                 )
             used_couriers.add(best_j)
-            assignments.append((i, best_j))
+            pos_assignments.append((i, best_j))
+            labeled_assignments.append(
+                (problem.orders[i].order_index, problem.couriers[best_j].courier_index)
+            )
             total_km += best_dist
 
         return DispatchAssignmentSolution(
-            assignments=tuple(assignments),
+            assignments=tuple(labeled_assignments),
             total_distance_km=total_km,
-            bitstring=self._assignments_to_bitstring(assignments, m, k),
+            bitstring=self._assignments_to_bitstring(pos_assignments, m, k),
         )
 
     def solve_hungarian_exact(
@@ -361,7 +419,7 @@ class MatchingDispatchEvaluator:
         m = len(problem.orders)
         k = len(problem.couriers)
         best_km = math.inf
-        best_assignments: Optional[Tuple[Tuple[int, int], ...]] = None
+        best_pos_assignments: Optional[Tuple[Tuple[int, int], ...]] = None
 
         for perm in itertools.permutations(range(k), m):
             feasible = True
@@ -373,15 +431,19 @@ class MatchingDispatchEvaluator:
                 total_km += distances[i][j]
             if feasible and total_km < best_km:
                 best_km = total_km
-                best_assignments = tuple((i, j) for i, j in enumerate(perm))
+                best_pos_assignments = tuple((i, j) for i, j in enumerate(perm))
 
-        if best_assignments is None:
+        if best_pos_assignments is None:
             raise QuantumDomainError("No feasible bipartite courier assignment exists")
 
+        labeled_assignments = tuple(
+            (problem.orders[i].order_index, problem.couriers[j].courier_index)
+            for i, j in best_pos_assignments
+        )
         return DispatchAssignmentSolution(
-            assignments=best_assignments,
+            assignments=labeled_assignments,
             total_distance_km=best_km,
-            bitstring=self._assignments_to_bitstring(best_assignments, m, k),
+            bitstring=self._assignments_to_bitstring(best_pos_assignments, m, k),
         )
 
     def decode_feasible_bitstring(
@@ -411,7 +473,9 @@ class MatchingDispatchEvaluator:
             if problem.orders[i].weight_kg > problem.couriers[j].capacity_kg:
                 return None
             used_couriers.add(j)
-            assignments.append((i, j))
+            assignments.append(
+                (problem.orders[i].order_index, problem.couriers[j].courier_index)
+            )
             total_km += distances[i][j]
 
         return DispatchAssignmentSolution(
@@ -432,7 +496,11 @@ class MatchingDispatchEvaluator:
         if total_shots <= 0:
             raise QuantumDomainError("Matching QAOA shot counts must be non-empty")
 
-        greedy = self.solve_greedy_fifo(problem)
+        greedy: Optional[DispatchAssignmentSolution]
+        try:
+            greedy = self.solve_greedy_fifo(problem)
+        except QuantumDomainError:
+            greedy = None
         exact = self.solve_hungarian_exact(problem)
 
         feasible_shots = 0
@@ -464,9 +532,10 @@ class MatchingDispatchEvaluator:
                 if mean_feasible_km > 1e-12
                 else 1.0
             )
-            gain_over_greedy_km = (
-                greedy.total_distance_km - best_feasible.total_distance_km
-            )
+            if greedy is not None:
+                gain_over_greedy_km = (
+                    greedy.total_distance_km - best_feasible.total_distance_km
+                )
 
         return MatchingDispatchMetrics(
             num_orders=len(problem.orders),

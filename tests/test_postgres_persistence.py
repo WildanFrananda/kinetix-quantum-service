@@ -56,6 +56,13 @@ def test_postgres_migrations_idempotent_and_repositories_round_trip() -> None:
     assert committed.millicredits_reserved == window.millicredits_reserved
     assert committed.millicredits_spent == window.millicredits_spent + 1000
 
+    refunded = budget_repo.refund_millicredits(
+        window_id=window.window_id,
+        spent_millicredits=400,
+        now=now,
+    )
+    assert refunded.millicredits_spent == window.millicredits_spent + 600
+
     job_repo = PostgresJobRepository(db)
     job = QuantumJob(
         job_id="pg-test-job-1",

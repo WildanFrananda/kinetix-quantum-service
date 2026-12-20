@@ -55,9 +55,29 @@ class GrpcMetricsInterceptor(_InterceptorBase):
                 metrics_sink.record_grpc_server_call(method, code_name)
                 raise
             except Exception:
-                metrics_sink.record_grpc_server_call(method, "INTERNAL")
+                aborted_code = _extract_context_code(context)
+                metrics_sink.record_grpc_server_call(
+                    method,
+                    aborted_code or "INTERNAL",
+                )
                 raise
-            metrics_sink.record_grpc_server_call(method, "OK")
+            status_code = _extract_context_code(context)
+            metrics_sink.record_grpc_server_call(method, status_code or "OK")
             return response
 
         return wrapped
+
+
+def _extract_context_code(context: grpc.ServicerContext) -> Optional[str]:
+    code_fn = getattr(context, "code", None)
+    if callable(code_fn):
+        code = code_fn()
+        name = getattr(code, "name", None)
+        if isinstance(name, str) and name:
+            return name
+    state = getattr(context, "_state", None)
+    state_code = getattr(state, "code", None)
+    state_name = getattr(state_code, "name", None)
+    if isinstance(state_name, str) and state_name:
+        return state_name
+    return None

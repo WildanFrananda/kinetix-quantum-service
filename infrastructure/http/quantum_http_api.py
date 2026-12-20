@@ -44,13 +44,6 @@ _TARGET_BY_NAME: Dict[str, ExecutionTarget] = {
     item.value: item for item in ExecutionTarget
 }
 _STATUS_BY_NAME: Dict[str, JobStatus] = {item.value: item for item in JobStatus}
-_ARTIFACT_NAMES: List[str] = [
-    "circuit.qasm",
-    "circuit.ll",
-    "source.qs",
-    "result.json",
-    "calibration.json",
-]
 
 
 @dataclass(frozen=True)
@@ -268,6 +261,21 @@ class QuantumHttpRouter:
             )
 
         backend_class_id = str(payload.get("backendClassId", "local:qdk")).strip()
+        anonymized_obj = payload.get("anonymizedPayload")
+        if anonymized_obj is None:
+            anonymized_payload_json = "{}"
+        elif isinstance(anonymized_obj, dict):
+            anonymized_payload_json = json.dumps(anonymized_obj, sort_keys=True)
+        elif isinstance(anonymized_obj, str):
+            anonymized_payload_json = anonymized_obj.strip() or "{}"
+        else:
+            return self._error_response(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_argument",
+                "anonymizedPayload must be a JSON object or JSON string",
+                route,
+            )
+
         try:
             preview = self._preview_quote.execute(
                 PreviewQuantumQuoteCommand(
@@ -276,9 +284,10 @@ class QuantumHttpRouter:
                     backend_class_id=backend_class_id,
                     shots=shots,
                     max_millicredits_limit=max_limit,
+                    anonymized_payload_json=anonymized_payload_json,
                 )
             )
-        except ValueError as exc:
+        except (QuantumDomainError, ValueError) as exc:
             return self._error_response(
                 HTTPStatus.BAD_REQUEST,
                 "invalid_argument",
@@ -369,6 +378,13 @@ class QuantumHttpRouter:
                 )
 
         raw_idempotency = str(payload.get("idempotencyKey", "")).strip()
+        if target == ExecutionTarget.REAL_QPU and not raw_idempotency:
+            return self._error_response(
+                HTTPStatus.BAD_REQUEST,
+                "invalid_argument",
+                "idempotencyKey is required for REAL_QPU execution",
+                route,
+            )
         idempotency_key = raw_idempotency or f"backoffice-{uuid.uuid4()}"
         backend_class_id = str(
             payload.get(
@@ -476,7 +492,7 @@ class QuantumHttpRouter:
             return {}
         try:
             parsed: object = json.loads(raw_body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             return None
         if not isinstance(parsed, dict):
             return None
@@ -539,14 +555,13 @@ class QuantumHttpRouter:
             "reason": preview.reason,
         }
 
-    @staticmethod
-    def _serialize_job(job: QuantumJob) -> Dict[str, object]:
+    def _serialize_job(self, job: QuantumJob) -> Dict[str, object]:
         parsed_metrics: object
         try:
             parsed_metrics = json.loads(job.metrics_json) if job.metrics_json else {}
         except json.JSONDecodeError:
             parsed_metrics = {}
-        artifacts: List[str] = list(_ARTIFACT_NAMES) if job.artifact_prefix else []
+        artifacts: List[str] = self._get_artifact.list_available(job)
         return {
             "jobId": job.job_id,
             "idempotencyKey": job.idempotency_key,

@@ -1,3 +1,5 @@
+from typing import List, Optional
+
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -47,3 +49,31 @@ class VersityGwArtifactStore(ArtifactStorePort):
             raise
         body = response["Body"].read()
         return bytes(body).decode("utf-8")
+
+    def list_keys(self, prefix: str) -> List[str]:
+        keys: List[str] = []
+        continuation_token: Optional[str] = None
+        while True:
+            if continuation_token is None:
+                response = self._client.list_objects_v2(
+                    Bucket=self._bucket,
+                    Prefix=prefix,
+                )
+            else:
+                response = self._client.list_objects_v2(
+                    Bucket=self._bucket,
+                    Prefix=prefix,
+                    ContinuationToken=continuation_token,
+                )
+            contents = response.get("Contents", [])
+            for item in contents:
+                key = item.get("Key")
+                if isinstance(key, str):
+                    keys.append(key)
+            if not response.get("IsTruncated"):
+                break
+            next_token = response.get("NextContinuationToken")
+            if not isinstance(next_token, str) or not next_token:
+                break
+            continuation_token = next_token
+        return sorted(keys)
