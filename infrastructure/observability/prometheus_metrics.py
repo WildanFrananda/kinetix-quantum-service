@@ -25,6 +25,7 @@ class PrometheusMetricsSink(MetricsSinkPort):
             ["method", "route", "status"],
             registry=self._registry,
         )
+        self._http_requests_total.labels(method="GET", route="/health", status="200")
         self._http_request_duration_seconds = Histogram(
             "kinetix_http_request_duration_seconds",
             "Time to answer an HTTP request, by method and route template",
@@ -32,11 +33,16 @@ class PrometheusMetricsSink(MetricsSinkPort):
             buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
             registry=self._registry,
         )
+        self._http_request_duration_seconds.labels(method="GET", route="/health")
         self._grpc_server_calls_total = Counter(
             "kinetix_grpc_server_calls_total",
             "gRPC server RPC calls answered, by method and status code",
             ["method", "grpc_code"],
             registry=self._registry,
+        )
+        self._grpc_server_calls_total.labels(
+            method="/grpc.health.v1.Health/Check",
+            grpc_code="OK",
         )
         self._jobs_total = Counter(
             "quantum_jobs_total",
