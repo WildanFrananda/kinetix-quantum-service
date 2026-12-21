@@ -5,6 +5,10 @@ from pathlib import Path
 from types import FrameType
 from typing import Optional
 
+from application.capture_shadow_snapshot_use_case import (
+    CaptureMatchingShadowUseCase,
+    CaptureWarehouseShadowUseCase,
+)
 from application.preview_quote_use_case import PreviewQuantumQuoteUseCase
 from application.query_use_cases import (
     GetBudgetSummaryUseCase,
@@ -24,6 +28,7 @@ from infrastructure.compiler.scipy_qaoa_optimizer import ScipyQaoaWarmStartOptim
 from infrastructure.config.settings import QuantumServiceConfig
 from infrastructure.grpc.grpc_server import QuantumGrpcServer
 from infrastructure.grpc.quantum_servicer import QuantumGrpcServicer
+from infrastructure.grpc.shadow_feed_client import GrpcShadowFeedClient
 from infrastructure.http.ops_server import OpsHttpServer
 from infrastructure.http.quantum_http_api import QuantumHttpRouter
 from infrastructure.observability.prometheus_metrics import PrometheusMetricsSink
@@ -120,6 +125,19 @@ def run_service() -> int:
         clock=clock,
         max_local_sim_qubits=config.max_local_sim_qubits,
     )
+    shadow_feed_client = GrpcShadowFeedClient(
+        warehouse_grpc_url=config.warehouse_grpc_url,
+        matching_grpc_url=config.matching_grpc_url,
+        pki_dir=config.pki_dir,
+    )
+    capture_warehouse_shadow = CaptureWarehouseShadowUseCase(
+        shadow_feed=shadow_feed_client,
+        max_local_sim_qubits=config.max_local_sim_qubits,
+    )
+    capture_matching_shadow = CaptureMatchingShadowUseCase(
+        shadow_feed=shadow_feed_client,
+        max_local_sim_qubits=config.max_local_sim_qubits,
+    )
 
     servicer = QuantumGrpcServicer(
         submit_job=submit_job,
@@ -139,6 +157,8 @@ def run_service() -> int:
         reconcile_unknown=reconcile_unknown,
         get_artifact=get_artifact,
         preview_quote=preview_quote,
+        capture_warehouse_shadow=capture_warehouse_shadow,
+        capture_matching_shadow=capture_matching_shadow,
     )
 
     grpc_server = QuantumGrpcServer(
