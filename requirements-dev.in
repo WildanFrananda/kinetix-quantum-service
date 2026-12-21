@@ -5,4 +5,4 @@ mypy-protobuf==5.1.0
 pytest==9.2.0
 mypy==2.4.1
 types-protobuf==7.35.1.20261122
-hypothesis==6.135.2
+hypothesis==6.173.2
