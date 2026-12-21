@@ -30,6 +30,8 @@ class QuantumServiceConfig:
     window_allocated_millicredits: int
     max_millicredits_per_job: int
     max_local_sim_qubits: int
+    warehouse_grpc_url: str
+    matching_grpc_url: str
 
     @classmethod
     def from_env(
@@ -73,6 +75,8 @@ class QuantumServiceConfig:
             source,
             "QUANTUM_MAX_LOCAL_SIM_QUBITS",
         )
+        warehouse_grpc_url = cls._require(source, "WAREHOUSE_GRPC_URL")
+        matching_grpc_url = cls._require(source, "MATCHING_GRPC_URL")
         if max_per_job > window_allocated:
             raise InvalidConfigurationError(
                 "QUANTUM_MAX_MILLICREDITS_PER_JOB cannot exceed QUANTUM_WINDOW_ALLOCATED_MILLICREDITS"
@@ -104,6 +108,8 @@ class QuantumServiceConfig:
             window_allocated_millicredits=window_allocated,
             max_millicredits_per_job=max_per_job,
             max_local_sim_qubits=max_local_sim_qubits,
+            warehouse_grpc_url=warehouse_grpc_url,
+            matching_grpc_url=matching_grpc_url,
         )
 
     @staticmethod

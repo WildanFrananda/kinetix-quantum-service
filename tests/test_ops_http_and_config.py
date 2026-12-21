@@ -35,6 +35,8 @@ def _valid_env() -> Dict[str, str]:
         "QUANTUM_WINDOW_ALLOCATED_MILLICREDITS": "25000",
         "QUANTUM_MAX_MILLICREDITS_PER_JOB": "1500",
         "QUANTUM_MAX_LOCAL_SIM_QUBITS": "16",
+        "WAREHOUSE_GRPC_URL": "kinetix-warehouse-grpc:50051",
+        "MATCHING_GRPC_URL": "kinetix-matching-service:50053",
     }
 
 

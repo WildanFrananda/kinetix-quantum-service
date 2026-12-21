@@ -40,3 +40,7 @@ class ArtifactNotFoundError(QuantumDomainError):
 
 class InvalidConfigurationError(QuantumDomainError):
     pass
+
+
+class ShadowFeedUnavailableError(QuantumDomainError):
+    pass

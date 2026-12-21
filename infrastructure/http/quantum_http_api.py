@@ -5,6 +5,10 @@ from http import HTTPStatus
 from typing import Dict, List, Mapping, Optional, Tuple
 from urllib.parse import parse_qs, unquote
 
+from application.capture_shadow_snapshot_use_case import (
+    CaptureMatchingShadowUseCase,
+    CaptureWarehouseShadowUseCase,
+)
 from application.preview_quote_use_case import (
     PreviewQuantumQuoteCommand,
     PreviewQuantumQuoteUseCase,
@@ -34,8 +38,10 @@ from domain.errors import (
     QpuUnavailableError,
     QuantumDomainError,
     QubitLimitExceededError,
+    ShadowFeedUnavailableError,
 )
 from domain.quantum_job import QuantumJob
+from domain.shadow_feed import MatchingShadowSnapshot, WarehouseShadowSnapshot
 
 _WORKLOAD_BY_NAME: Dict[str, WorkloadType] = {
     item.value: item for item in WorkloadType
@@ -66,6 +72,8 @@ class QuantumHttpRouter:
         reconcile_unknown: ReconcileUnknownSubmissionsUseCase,
         get_artifact: GetQuantumArtifactUseCase,
         preview_quote: PreviewQuantumQuoteUseCase,
+        capture_warehouse_shadow: Optional[CaptureWarehouseShadowUseCase] = None,
+        capture_matching_shadow: Optional[CaptureMatchingShadowUseCase] = None,
     ) -> None:
         self._submit_job = submit_job
         self._get_job = get_job
@@ -75,6 +83,8 @@ class QuantumHttpRouter:
         self._reconcile_unknown = reconcile_unknown
         self._get_artifact = get_artifact
         self._preview_quote = preview_quote
+        self._capture_warehouse_shadow = capture_warehouse_shadow
+        self._capture_matching_shadow = capture_matching_shadow
 
     def handle_get(self, path: str, query: str) -> Optional[HttpResponse]:
         if path == "/api/v1/quantum/budget":
@@ -95,6 +105,12 @@ class QuantumHttpRouter:
 
         if path == "/api/v1/quantum/jobs":
             return self._handle_list_jobs(query)
+
+        if path == "/api/v1/quantum/shadow/warehouse":
+            return self._handle_warehouse_shadow(query)
+
+        if path == "/api/v1/quantum/shadow/matching":
+            return self._handle_matching_shadow(query)
 
         if path.startswith("/api/v1/quantum/jobs/"):
             suffix = path[len("/api/v1/quantum/jobs/") :]
@@ -485,6 +501,146 @@ class QuantumHttpRouter:
             },
             route,
         )
+
+    def _handle_warehouse_shadow(self, query: str) -> HttpResponse:
+        route = "/api/v1/quantum/shadow/warehouse"
+        if self._capture_warehouse_shadow is None:
+            return self._error_response(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "shadow_feed_unconfigured",
+                "Warehouse shadow feed is not configured",
+                route,
+            )
+        params = parse_qs(query, keep_blank_values=False)
+        max_tasks = 6
+        raw_max = params.get("maxTasks", [""])[0].strip()
+        if raw_max:
+            try:
+                max_tasks = int(raw_max)
+            except ValueError:
+                return self._error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_argument",
+                    "maxTasks must be an integer",
+                    route,
+                )
+            if max_tasks < 2 or max_tasks > 16:
+                return self._error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_argument",
+                    "maxTasks must be between 2 and 16",
+                    route,
+                )
+        try:
+            snapshot = self._capture_warehouse_shadow.execute(max_tasks=max_tasks)
+        except ShadowFeedUnavailableError as exc:
+            return self._error_response(
+                HTTPStatus.BAD_GATEWAY,
+                "shadow_feed_unavailable",
+                str(exc),
+                route,
+            )
+        return self._json_response(
+            HTTPStatus.OK,
+            self._serialize_warehouse_shadow(snapshot),
+            route,
+        )
+
+    def _handle_matching_shadow(self, query: str) -> HttpResponse:
+        route = "/api/v1/quantum/shadow/matching"
+        if self._capture_matching_shadow is None:
+            return self._error_response(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "shadow_feed_unconfigured",
+                "Matching shadow feed is not configured",
+                route,
+            )
+        params = parse_qs(query, keep_blank_values=False)
+        max_orders = 3
+        max_couriers = 3
+        raw_orders = params.get("maxOrders", [""])[0].strip()
+        if raw_orders:
+            try:
+                max_orders = int(raw_orders)
+            except ValueError:
+                return self._error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_argument",
+                    "maxOrders must be an integer",
+                    route,
+                )
+            if max_orders < 2 or max_orders > 4:
+                return self._error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_argument",
+                    "maxOrders must be between 2 and 4",
+                    route,
+                )
+        raw_couriers = params.get("maxCouriers", [""])[0].strip()
+        if raw_couriers:
+            try:
+                max_couriers = int(raw_couriers)
+            except ValueError:
+                return self._error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_argument",
+                    "maxCouriers must be an integer",
+                    route,
+                )
+            if max_couriers < 2 or max_couriers > 4:
+                return self._error_response(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_argument",
+                    "maxCouriers must be between 2 and 4",
+                    route,
+                )
+        try:
+            snapshot = self._capture_matching_shadow.execute(
+                max_orders=max_orders,
+                max_couriers=max_couriers,
+            )
+        except ShadowFeedUnavailableError as exc:
+            return self._error_response(
+                HTTPStatus.BAD_GATEWAY,
+                "shadow_feed_unavailable",
+                str(exc),
+                route,
+            )
+        return self._json_response(
+            HTTPStatus.OK,
+            self._serialize_matching_shadow(snapshot),
+            route,
+        )
+
+    @staticmethod
+    def _serialize_warehouse_shadow(
+        snapshot: WarehouseShadowSnapshot,
+    ) -> Dict[str, object]:
+        return {
+            "source": snapshot.source,
+            "capturedAt": snapshot.captured_at.isoformat(),
+            "totalPendingTasks": snapshot.total_pending_tasks,
+            "capturedTasksCount": len(snapshot.tasks),
+            "sufficientForQaoa": snapshot.sufficient_for_qaoa,
+            "reason": snapshot.reason,
+            "payload": snapshot.payload,
+        }
+
+    @staticmethod
+    def _serialize_matching_shadow(
+        snapshot: MatchingShadowSnapshot,
+    ) -> Dict[str, object]:
+        return {
+            "source": snapshot.source,
+            "capturedAt": snapshot.captured_at.isoformat(),
+            "totalPendingOrders": snapshot.total_pending_orders,
+            "totalOnlineCouriers": snapshot.total_online_couriers,
+            "capturedOrdersCount": len(snapshot.orders),
+            "capturedCouriersCount": len(snapshot.couriers),
+            "sufficientForQaoa": snapshot.sufficient_for_qaoa,
+            "reason": snapshot.reason,
+            "payload": snapshot.payload,
+        }
 
     @staticmethod
     def _parse_json_object(raw_body: bytes) -> Optional[Dict[str, object]]:

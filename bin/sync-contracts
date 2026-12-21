@@ -4,17 +4,27 @@ set -eu
 cd "$(dirname "$0")/.."
 
 CONTRACTS_DIR="${KINETIX_CONTRACTS_DIR:-../kinetix-contracts}"
-PROTO_SRC="$CONTRACTS_DIR/proto/quantum/v1/quantum.proto"
 
-if [ ! -f "$PROTO_SRC" ]; then
-  echo "Contracts proto not found: $PROTO_SRC" >&2
-  exit 1
-fi
+for rel in \
+  common/v1/common.proto \
+  fulfillment/v1/task.proto \
+  fleet/v1/fleet.proto \
+  quantum/v1/quantum.proto; do
+  src="$CONTRACTS_DIR/proto/$rel"
+  if [ ! -f "$src" ]; then
+    echo "Contracts proto not found: $src" >&2
+    exit 1
+  fi
+  dest=".contracts/proto/$rel"
+  mkdir -p "$(dirname "$dest")"
+  cp "$src" "$dest"
+done
 
-mkdir -p .contracts/proto/quantum/v1
-cp "$PROTO_SRC" .contracts/proto/quantum/v1/quantum.proto
-
-rm -rf infrastructure/grpc/generated/quantum
+rm -rf \
+  infrastructure/grpc/generated/common \
+  infrastructure/grpc/generated/fulfillment \
+  infrastructure/grpc/generated/fleet \
+  infrastructure/grpc/generated/quantum
 mkdir -p infrastructure/grpc/generated
 
 ./bin/dev python -m grpc_tools.protoc \
@@ -23,28 +33,38 @@ mkdir -p infrastructure/grpc/generated
   --grpc_python_out=/app/infrastructure/grpc/generated \
   --mypy_out=/app/infrastructure/grpc/generated \
   --mypy_grpc_out=/app/infrastructure/grpc/generated \
+  /app/.contracts/proto/common/v1/common.proto \
+  /app/.contracts/proto/fulfillment/v1/task.proto \
+  /app/.contracts/proto/fleet/v1/fleet.proto \
   /app/.contracts/proto/quantum/v1/quantum.proto
 
-touch infrastructure/grpc/generated/__init__.py
-touch infrastructure/grpc/generated/quantum/__init__.py
-touch infrastructure/grpc/generated/quantum/v1/__init__.py
+for pkg in common fulfillment fleet quantum; do
+  touch "infrastructure/grpc/generated/__init__.py"
+  touch "infrastructure/grpc/generated/$pkg/__init__.py"
+  touch "infrastructure/grpc/generated/$pkg/v1/__init__.py"
+done
 
 ./bin/dev python -c '
 from pathlib import Path
-for name in ("quantum_pb2_grpc.py", "quantum_pb2_grpc.pyi"):
-    path = Path("infrastructure/grpc/generated/quantum/v1") / name
-    text = path.read_text(encoding="utf-8")
-    text = text.replace(
-        "from quantum.v1 import quantum_pb2",
-        "from infrastructure.grpc.generated.quantum.v1 import quantum_pb2",
-    )
-    text = text.replace(
-        "import quantum.v1.quantum_pb2",
-        "import infrastructure.grpc.generated.quantum.v1.quantum_pb2",
-    )
-    text = text.replace(
-        "quantum.v1.quantum_pb2.",
-        "infrastructure.grpc.generated.quantum.v1.quantum_pb2.",
-    )
-    path.write_text(text, encoding="utf-8")
+base = Path("infrastructure/grpc/generated")
+packages = ("common", "fulfillment", "fleet", "quantum")
+for path in sorted(base.rglob("*.py")) + sorted(base.rglob("*.pyi")):
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    updated = []
+    for line in lines:
+        for pkg in packages:
+            if line.startswith(f"from {pkg}.v1 import "):
+                line = line.replace(
+                    f"from {pkg}.v1 import ",
+                    f"from infrastructure.grpc.generated.{pkg}.v1 import ",
+                    1,
+                )
+            elif line.startswith(f"import {pkg}.v1."):
+                line = line.replace(
+                    f"import {pkg}.v1.",
+                    f"import infrastructure.grpc.generated.{pkg}.v1.",
+                    1,
+                )
+        updated.append(line)
+    path.write_text("".join(updated), encoding="utf-8")
 '
