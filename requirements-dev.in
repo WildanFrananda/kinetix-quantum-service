@@ -1,8 +1,8 @@
 -r requirements.in
-grpcio-tools==1.86.0
+grpcio-tools==1.86.1
 grpc-stubs==1.53.0.6
 mypy-protobuf==5.1.0
 pytest==9.2.0
-mypy==2.4.1
-types-protobuf==7.35.1.20261122
-hypothesis==6.135.2
+mypy==2.5.0
+types-protobuf==7.37.0.20261218
+hypothesis==6.177.1
